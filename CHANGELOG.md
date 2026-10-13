@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Documented a global key to open the panel: `SUPER+CTRL+M` →
+  `omarchy-shell shell toggle case.monitor-switcher` (README "Open the panel
+  from anywhere"). Plugins cannot register Hyprland bindings, so this is a
+  suggestion users add to their own `bindings.lua`.
+- More shortcuts now lists the suggested `Super + Ctrl + M` key.
+- Docs-only/hint change: hold for the next functional release rather than
+  requesting a marketplace verification on its own.
+
 ## 3.2.3 — Boot guard reaches every install — 2026-10-11
 
 - 3.2.2 only protected a layout once it was regenerated (an `apply` or any

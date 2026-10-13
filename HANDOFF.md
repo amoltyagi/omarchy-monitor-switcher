@@ -354,3 +354,33 @@ The GitHub release attachments are replaced by just the three reviewed previews.
 - For marketplace review: the only new startup behaviour is this one-time,
   idempotent rewrite of the plugin's own generated file, using the plugin's
   existing atomic, symlink-refusing `write_file`.
+
+## Unreleased — global "open panel" key (October 13, 2026)
+
+- The user's machine binds `SUPER + CTRL + M` → `omarchy-shell shell toggle
+  case.monitor-switcher` in `~/.config/hypr/bindings.lua` (modelled on
+  Omarchy's `SUPER + CTRL + A` → `omarchy-shell shell toggle omarchy.audio` in
+  `$OMARCHY_PATH/default/hypr/bindings/utilities.lua`). Verified with
+  `hyprctl configerrors` and `omarchy menu keybindings --print`.
+- `SUPER + CTRL + M` was free on stock Omarchy 4.x. `SUPER + CTRL + D`
+  ("Display") opens the built-in `omarchy.monitor` panel, which is not
+  used here; README documents rebinding D as the alternative.
+- Plugins cannot ship keybindings: the manifest schema
+  (`services/PluginRegistry.qml`, `omarchy plugin validate`) has no binding
+  field. Writing to the user's Hyprland config from the plugin was rejected
+  as intrusive and likely to fail marketplace security review. So the change
+  is docs/hint only: README "Open the panel from anywhere", one row in the
+  panel's More shortcuts list, and a CHANGELOG `Unreleased` entry.
+- Marketplace: listing (omacom/omarchy-plugin-marketplace) was at
+  `c7535ff` = 3.2.3 with no pending request. Decision: do not request a
+  verification for this alone; ship it with the next functional release.
+  Update procedure: push, then the "Plugin verification" issue form → "Verify
+  and publish a newer upstream commit" with plugin ID, repo URL and full
+  40-char HEAD SHA; needs maintainer approval.
+- Validation: model 18/18, registry 7/7, action 1/1, qml.test.js 1/1,
+  qmltestrunner 15/15, Python 11/11, backend 93/93, `omarchy plugin validate`
+  clean.
+  `tests/backend.test.js` runs for minutes; if killed by a timeout it leaves
+  stub processes (`_refresh-watchdog`, `verify_layout` loops) with
+  `HOME=/tmp/monitor-switcher-test-*`. They use a stub `hyprctl`, not the live
+  compositor; kill them and remove those temp dirs.

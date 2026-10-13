@@ -798,7 +798,8 @@ Panel {
                   ["O", "Rotate the selected display (portrait or landscape)"],
                   ["P", "Turn the selected display on or off"],
                   ["A", "Open display arrangement"],
-                  ["Esc", "Close settings, then close the panel"]
+                  ["Esc", "Close settings, then close the panel"],
+                  ["Super + Ctrl + M", "Suggested key to open this panel from anywhere (add it to ~/.config/hypr/bindings.lua)"]
                 ]
                 Item {
                   required property var modelData

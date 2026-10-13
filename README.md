@@ -138,6 +138,28 @@ In Arrange, arrows place the selected display relative to the reference display;
 `n` selects the next display and Enter applies the preview. All monitor numbers
 match config order, regardless of their current physical position.
 
+### Open the panel from anywhere
+
+Plugins cannot register Hyprland keybindings, so add one yourself to
+`~/.config/hypr/bindings.lua`, the same way Omarchy binds `SUPER+CTRL+A` to
+Audio:
+
+```lua
+o.bind("SUPER + CTRL + M", "Monitor Desk", "omarchy-shell shell toggle case.monitor-switcher")
+```
+
+`SUPER+CTRL+M` is unbound on a stock Omarchy install; check
+`omarchy menu keybindings --print` first if you have custom bindings. To reuse
+Omarchy's own Display key instead (it opens the built-in monitor panel), unbind
+it first:
+
+```lua
+hl.unbind("SUPER + CTRL + D")
+o.bind("SUPER + CTRL + D", "Monitor Desk", "omarchy-shell shell toggle case.monitor-switcher")
+```
+
+### Toggle displays without the panel
+
 To toggle displays without opening the panel, add bindings to
 `~/.config/hypr/bindings.lua`. Numbers follow **config order**, not connector names:
 
