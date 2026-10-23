@@ -445,6 +445,15 @@ The GitHub release attachments are replaced by just the three reviewed previews.
   clean, `bash -n`/`git diff --check` clean. An independent verifier reviewed
   the full diff and reran the suite: PASS.
 - Release notes: no new artwork or visual redesign; version 3.3.0.
+- Release state: commit `1b6ce94` (`3.3.0 - hardening release after full code
+  review`), annotated tag `v3.3.0`, pushed to `origin/main` on 2026-10-23. Later
+  docs-only commits are follow-ups to the same version; use the current `main`
+  HEAD SHA when requesting marketplace verification.
+- Marketplace: the listing keeps serving the previously verified 3.2.3 snapshot
+  (`c7535ff`) until a **Verify and publish a newer upstream commit** request for
+  the new HEAD is submitted and approved. Pushing a commit or tag does not
+  update the marketplace entry by itself; its daily refresh only picks up
+  metadata and previews.
 - Not addressed in this release (recorded for later): settings for outputs
   absent at the last apply / hotplug re-apply, symlinked `$HOME`/`.config`,
   panel action timeout vs backend worst case, extreme size-ratio gallery

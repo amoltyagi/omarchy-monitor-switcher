@@ -5,8 +5,9 @@
 Monitor Desk 3.3 has **no new features**. It is a reliability pass over the
 whole plugin after a full code review: display changes are safer to apply and
 recover from, hardware identity survives cable and dock changes, and the panel
-and Night Light are more resilient. The look and controls are unchanged, so the
-existing screenshots still apply.
+and Night Light are more resilient. The layout and panel visuals are unchanged
+(only footer/help wording was corrected), so the existing screenshots still
+apply.
 
 ## Safer display changes
 
@@ -52,9 +53,10 @@ existing screenshots still apply.
   service.
 - A gamma control conflict (for example during a service handover) retries with
   backoff instead of staying latched.
-- Malformed Wayland events, oversized requests and late control events are
-  handled without killing the service, and the preference/config caps are
-  aligned so long-lived docks cannot lock Night Light out.
+- Malformed Wayland events now fail with one clean error line instead of a
+  traceback; oversized stdin requests are dropped and late control events are
+  ignored. The preference/config caps are aligned and turning a fresh output off
+  no longer grows the preference file.
 
 ## Panel
 
@@ -76,7 +78,8 @@ existing screenshots still apply.
   shortcuts are unchanged; manifest is **3.3.0**.
 - The 3.2.2/3.2.3 boot guard is unchanged and still protects against a selected
   monitor being unplugged at boot.
-- No new screenshots or artwork: the panel is visually unchanged.
+- No new screenshots or artwork: the layout and panel visuals are unchanged
+  apart from corrected footer/help wording.
 - Update with:
 
 ```bash

@@ -316,9 +316,11 @@ the temperature menu; the other displays keep their own settings. The menu opens
 above the toggle when there is not enough room below. Off restores that output's
 original gamma; the cool illustration means no plugin warming, not an additional
 blue filter. Preferences follow the monitor identity when available and reapply
-on reconnect or shell restart. An unavailable or conflicting gamma controller
-produces a visible error. A separate global Night Light, such as hyprsunset,
-still affects every monitor and can compound this plugin's warming.
+on reconnect or shell restart. A conflicting gamma controller (for example
+another app holding this output's gamma) is retried with backoff; if it stays
+unavailable, a visible error is reported. A separate global Night Light, such
+as hyprsunset, still affects every monitor and can compound this plugin's
+warming.
 
 Successful applies and confirmed trials save the latest verified layout for
 up to eight connected monitor combinations. **Restore working layout…** starts
@@ -365,9 +367,16 @@ error. An entry whose monitor is absent while its connector is now used by
 another entry is parked as `PARKED-<old output>` (for example `PARKED-DP-1`):
 it shows as disconnected, keeps its identity, settings and off-state, and
 rebinds automatically when the monitor returns. Parked entries stay in config
-order, so one can occupy a number; it shows as disconnected, and layout
-commands that need the monitor refuse with an error. Monitors that report
-identical identities fall back to connector matching.
+order, so one can occupy a number; commands that need that monitor report it as
+disconnected. Monitors that report identical identities fall back to connector
+matching.
+
+`state`, `plan` and `apply` also persist small metadata repairs while they run
+(a pending trial keeps `state` read-only): unclean scales are rounded to
+Hyprland's clean steps, an explicit mode the monitor no longer advertises is
+mapped to an advertised rate (or `preferred`), and missing geometry snapshots
+are filled in. These repairs do not change the live layout by themselves; a
+layout change applies on the next command or trial.
 
 Each connector must appear only once. The backend reports duplicate entries
 instead of generating competing rules. Temporary FALLBACK outputs are not
@@ -385,7 +394,7 @@ hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1 })
 |---|---|
 | `~/.config/monitor-switcher/config.json` | Monitor order and settings |
 | `~/.config/monitor-switcher/night-light.json` | Per-monitor Night Light preferences |
-| `~/.local/state/monitor-switcher/state.json` | Disabled outputs |
+| `~/.local/state/monitor-switcher/state.json` | Disabled outputs (validated; invalid content falls back to the default shape) |
 | `~/.local/state/monitor-switcher/working-layouts.json` | Last verified layout for up to eight monitor combinations |
 | `~/.local/state/monitor-switcher/refresh-pending.json` | Temporary trial and rollback backup |
 | `~/.local/state/monitor-switcher/refresh-watchdog.json` | Startup record of the detached trial watchdog (temporary) |
@@ -400,7 +409,15 @@ File access is guarded and bounded: reads reject symlinks, special files and
 oversized input. Writes are staged as hidden `.<name>.XXXXXX` files in the
 target directory and atomically renamed. Layout commands are serialized.
 Refresh trials back up both config and generated rules, validate reload results,
-and verify the active mode before confirmation.
+and verify the active mode before confirmation. An unreadable, malformed or
+wrong-shaped `state.json` is ignored with a warning and treated as the default;
+a corrupt recovery history is replaced with a fresh one instead of blocking
+Keep.
+
+`monitor-switcher migrate` only rewrites a generated file whose lines exactly
+match the generator. It refuses hand-edited files and files containing Lua block
+comments (`--[[ … --]]`) and leaves them untouched; run
+`monitor-switcher apply` to regenerate such a file instead.
 
 ### Boot guard
 
@@ -430,9 +447,12 @@ The updater shows the diff, fast-forwards after confirmation, and validates
 locally. Marketplace verification is a separate exact-commit snapshot; it does
 not pin an installed plugin to that commit.
 
-Maintainers: bump `manifest.json`, update [CHANGELOG.md](CHANGELOG.md) and root
-`preview.png`, then push. The marketplace's daily refresh can pick up new metadata
-and previews. To verify the new snapshot, submit the
+Maintainers: bump `manifest.json`, update [CHANGELOG.md](CHANGELOG.md), update
+root `preview.png` when artwork changes, tag the release, then push. The
+marketplace's daily refresh can pick up new metadata and previews, but it does
+not move the listing to the new code on its own: the entry keeps serving the
+last verified commit until a verification request for the new HEAD is approved.
+To verify the new snapshot, submit the
 [Verify or update a listed plugin form](https://github.com/omacom/omarchy-plugin-marketplace/issues/new?template=verify-plugin.yml)
 with the full new HEAD SHA and action **Verify and publish a newer upstream
 commit**. Passing automation still requires marketplace-maintainer approval.

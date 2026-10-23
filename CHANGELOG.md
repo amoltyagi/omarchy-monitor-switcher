@@ -2,8 +2,9 @@
 
 ## 3.3.0 — Hardening release — 2026-10-23
 
-**Correctness and documentation pass from the 2026-10-23 code review.** No
-public plugin ID, command, path or setting changes.
+**Correctness and documentation pass from the 2026-10-23 code review.** The
+public plugin ID, command surface, file paths and settings schema are unchanged;
+the behavior changes are listed below.
 
 - **Monitor identities reconcile instead of failing.** Unique EDID identities
   are matched across connectors, so swapping or renaming cables rebinds each
@@ -53,9 +54,10 @@ public plugin ID, command, path or setting changes.
 - **Night Light robustness.** Reconcile no longer crashes when an output
   disappears during another output's apply; a failed gamma control is retried
   with backoff instead of staying off forever; the entry cap is raised and
-  turning a fresh output off no longer grows the preference file; short,
-  oversized and late protocol events are handled; and the temperature range is
-  standardized at 2500–5000 K.
+  turning a fresh output off no longer grows the preference file; a short
+  protocol event now fails with one clean error line instead of a traceback,
+  oversized stdin requests are dropped, and late control events are ignored;
+  and the temperature range is standardized at 2500–5000 K.
 - **Panel fixes.** A recovery trial started while Arrange is open shows
   Keep/Revert; confirmation starts on the safe Revert choice; only the open
   panel polls, reads brightness once per snapshot and runs `migrate` from the
@@ -68,19 +70,19 @@ public plugin ID, command, path or setting changes.
 - **Docs.** README scopes the Keep/Revert claim to trial changes, documents the
   boot guard's exact guarantee and limits, separates adopted config values from
   omitted-field defaults, updates the CLI/rotate/plan/swap semantics, lists the
-  lock/watchdog/action temp files, and fixes the development test commands
+  lock/watchdog/action temp files, fixes the development test commands
   (Node 26 `--test-isolation=none`, a backend-suite warning and a `bash -n`
-  loop). UPSTREAM records the current Omarchy/Qt/Hyprland versions; HANDOFF is
-  marked as a historical log with local paths removed; `.gitignore` ignores
-  `__pycache__/` and `*.pyc`.
+  loop), and documents the fixed `usage` block. UPSTREAM records the current
+  Omarchy/Qt/Hyprland versions; HANDOFF is marked as a historical log with
+  local paths removed; `.gitignore` ignores `__pycache__/` and `*.pyc`.
 - Documented a global key to open the panel: `SUPER+CTRL+M` →
   `omarchy-shell shell toggle case.monitor-switcher` (README "Open the panel
   from anywhere"). Plugins cannot register Hyprland bindings, so this is a
   suggestion users add to their own `bindings.lua`.
 - More shortcuts now lists the suggested `Super + Ctrl + M` key.
-- Released as **3.3.0** (hardening release). No visual redesign, new artwork or
-  layout change; plugin ID, commands, config/state paths and manifest identity
-  are unchanged.
+- Released as **3.3.0** (hardening release). No visual redesign or new artwork;
+  the panel layout and controls are unchanged. Plugin ID, commands,
+  config/state paths and manifest identity are unchanged.
 
 ## 3.2.3 — Boot guard reaches every install — 2026-10-11
 
