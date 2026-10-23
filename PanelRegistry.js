@@ -102,6 +102,28 @@ function activePanel(screenName) {
     || panels.find(function(p) { return p.opened }) || panels[0]
 }
 
+function ipcOwnerPanel() {
+  return panels.find(function(p) { return p.ipcOwner }) || null
+}
+
+// "Reopen the panel to retry" must work from any screen: whichever panel is
+// opened asks the current IPC owner to restart the single Night Light service.
+function restartNightLight() {
+  var owner = ipcOwnerPanel()
+  if (!owner || typeof owner.restartNightLight !== "function") return false
+  owner.restartNightLight()
+  return true
+}
+
+// The boot-guard migration also belongs to the IPC owner; a pending trial can
+// defer it, and a later open from any screen asks the owner to retry.
+function retryMigrate() {
+  var owner = ipcOwnerPanel()
+  if (!owner || typeof owner.retryMigrate !== "function") return false
+  owner.retryMigrate()
+  return true
+}
+
 
 function publishNightLight(state) {
   nightLightSnapshot = state

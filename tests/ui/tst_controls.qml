@@ -286,5 +286,39 @@ Item {
       verify(point.y >= 0)
       verify(point.y + button.popup.contentItem.height <= 650)
     }
+
+    function test_owning_chip_closes_its_popup_without_reopening() {
+      arrangement.visible = false
+      gallery.visible = true
+      wait(100)
+      var rotate = findChild(gallery, "rotation-DP-2")
+      verify(rotate !== null)
+      mouseClick(rotate, rotate.width / 2, rotate.height / 2)
+      compare(gallery.editorField, "rotation")
+      verify(rotate.popup.visible)
+      mouseClick(rotate, rotate.width / 2, rotate.height / 2)
+      wait(50)
+      compare(gallery.editorOutput, "", "a second press on the rotation chip closes its popup")
+      compare(rotate.popup.visible, false)
+
+      var night = findChild(gallery, "nightlight-DP-2")
+      verify(night !== null)
+      mouseClick(night, night.width / 2, night.height / 2)
+      compare(gallery.editorField, "nightlight")
+      verify(night.popup.visible)
+      mouseClick(night, night.width / 2, night.height / 2)
+      wait(50)
+      compare(gallery.editorOutput, "", "a second press on the Night Light chip closes its popup")
+      compare(night.popup.visible, false)
+
+      // A press elsewhere still dismisses the popup.
+      gallery.openEditor(1, "rotation")
+      wait(50)
+      verify(rotate.popup.visible)
+      mouseClick(gallery, 4, 4)
+      wait(50)
+      compare(gallery.editorOutput, "", "an outside press dismisses the popup")
+      compare(rotate.popup.visible, false)
+    }
   }
 }

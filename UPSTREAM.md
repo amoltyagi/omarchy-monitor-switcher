@@ -11,7 +11,7 @@ local features.
 | Original source | `/usr/share/omarchy/shell/plugins/panels/monitor/{Panel.qml,Model.js}` |
 | Upstream repository | https://github.com/basecamp/omarchy |
 | Originally forked from | Omarchy 4.0.0 |
-| Current integration verified on | Omarchy 4.0.3, Hyprland 0.56.2 (Lua), Qt 6.11.2 |
+| Current integration verified on | Omarchy 4.0.6, Hyprland 0.56.2 (Lua), Qt 6.12.0 (checked 2026-10-23 with `pacman -Q omarchy qt6-base` and `hyprctl version`) |
 | License | MIT; see `LICENSE.upstream` |
 
 ## Local components
@@ -28,7 +28,7 @@ local features.
 | `Model.js` | Pure scale/mode, physical geometry and arrangement helpers |
 | `DragSlider.qml` | Wheel-safe brightness/text-size sliders |
 | `MonitorLogo.qml` | Theme-tinted vector identity |
-| `bin/monitor-switcher` | Persistent config/state, collision-free returning monitors, rotation reflow, verified actions and rollback |
+| `bin/monitor-switcher` | Persistent config/state, identity reconciliation, collision-free returning monitors, rotation/footprint reflow, verified actions and rollback |
 | `bin/monitor-nightlight.py` | Per-output gamma controls, saved temperature preferences and hotplug replay |
 | `bin/monitor-action` | Detached display changes that survive their originating panel |
 

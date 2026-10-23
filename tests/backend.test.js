@@ -46,6 +46,11 @@ if (args === 'monitors all -j') {
   const text = layout ?? '';
   const mode = text.match(/output = "DP-1", mode = "([0-9]+)x([0-9]+)@([0-9.]+)"/);
   const changing = (mode && Number(mode[3]) !== 60) || (control.failGenerated && text.startsWith('-- GENERATED'));
+  const reloadCall = fs.readFileSync(path.join(home, 'calls'), 'utf8').split('\\n').filter(c => c === 'reload').length;
+  if (control.failReloadAt && reloadCall >= control.failReloadAt) {
+    fs.appendFileSync(path.join(home, 'reload-failures'), 'failed\\n');
+    console.error('stub reload failure'); process.exit(1);
+  }
   if ((changing && control.failure === 'reload') || control.failure === 'always-reload') {
     fs.appendFileSync(path.join(home, 'reload-failures'), 'failed\\n');
     console.error('stub reload failure'); process.exit(1);
@@ -90,7 +95,12 @@ if (args === 'monitors all -j') {
 } else if (args === 'configerrors -j') {
   const text = fs.existsSync(lua) ? fs.readFileSync(lua, 'utf8') : '';
   const changing = text.includes('@240.00') || (control.failGenerated && text.startsWith('-- GENERATED'));
-  console.log(JSON.stringify(control.failure === 'configerrors' && changing ? ['stub invalid mode'] : (control.configerrors ?? [])));
+  // A freshly generated guarded layout can introduce a NEW compositor error
+  // while the pre-existing ones stay the same (A1 baseline comparison).
+  const errors = control.newConfigerrors && text.startsWith('-- GENERATED')
+    ? control.newConfigerrors
+    : control.failure === 'configerrors' && changing ? ['stub invalid mode'] : (control.configerrors ?? []);
+  console.log(JSON.stringify(errors));
 } else if (args === 'eval hl.dispatch(hl.dsp.focus({monitor = "DP-1"}))' || args === 'eval hl.dispatch(hl.dsp.focus({monitor = "DP-2"}))') {
   const live = JSON.parse(fs.readFileSync(liveFile, 'utf8'));
   for (const m of live) m.focused = m.name === (args.includes('"DP-1"') ? 'DP-1' : 'DP-2');
@@ -104,6 +114,10 @@ if (args === 'monitors all -j') {
   const name = args.match(/output = "([A-Za-z0-9_.-]+)"/)[1];
   const monitor = live.find(m => m.name === name);
   fs.appendFileSync(path.join(home, 'bounces'), name + ' ' + (args.includes('disabled = true') ? 'off' : 'on') + '\\n');
+  // A re-enable that the compositor rejects must fall back to a reload (A3).
+  if (!args.includes('disabled = true') && control.failReenable === name) {
+    console.error('stub eval failure'); process.exit(1);
+  }
   if (monitor) {
     if (args.includes('disabled = true')) {
       // Remember the running size so the re-enable restores it, like a real bounce.
@@ -118,6 +132,8 @@ if (args === 'monitors all -j') {
       monitor.disabled = false;
       monitor.width = monitor.baseWidth || monitor.width || 1920;
       monitor.height = monitor.baseHeight || monitor.height || 1080;
+      // Simulate a compositor that reapplies the wrong origin after the bounce.
+      if (control.bounceShift) monitor.x = (monitor.x ?? 0) + Number(control.bounceShift);
     }
     fs.writeFileSync(liveFile, JSON.stringify(live));
   }
@@ -188,6 +204,26 @@ async function fixture(t, options = {}) {
       });
     });
   }
+  // Spawn without waiting, exposing the child (the watchdog FD test inspects it).
+  function start(...args) {
+    const child = spawn('/usr/bin/bash', [backend, ...args], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    children.add(child);
+    let stdout = '', stderr = '';
+    child.stdout.on('data', data => { stdout += data; });
+    child.stderr.on('data', data => { stderr += data; });
+    const done = new Promise(resolve => child.on('close', (code, signal) => {
+      children.delete(child);
+      resolve({ code, signal, stdout, stderr });
+    }));
+    return { child, done };
+  }
+  const lockFailures = async pid => {
+    const { readdir, readlink } = await import('node:fs/promises');
+    const dirs = await readdir(`/proc/${pid}/fd`).catch(() => []);
+    const targets = await Promise.all(dirs.map(fd =>
+      readlink(`/proc/${pid}/fd/${fd}`).catch(() => '')));
+    return targets.filter(target => target === path.join(stateDir, 'lock')).length;
+  };
   const json = async file => JSON.parse(await readFile(file, 'utf8'));
   const watchdogs = new Set();
   async function rememberWatchdog() {
@@ -195,7 +231,9 @@ async function fixture(t, options = {}) {
   }
   async function stopWatchdog() {
     const { pid } = await json(path.join(stateDir, 'refresh-watchdog.json'));
-    process.kill(-pid, 'SIGKILL');
+    // The watchdog may already have exited (e.g. after exhausting its rollback
+    // attempt cap), which is fine: the test only needs it gone.
+    try { process.kill(-pid, 'SIGKILL'); } catch {}
     watchdogs.delete(pid);
   }
   t.after(async () => {
@@ -210,7 +248,7 @@ async function fixture(t, options = {}) {
     }
     await rm(home, { recursive: true, force: true });
   });
-  return { home, config, generated, stateDir, pending, bin, env, run, json, rememberWatchdog, stopWatchdog,
+  return { home, config, generated, stateDir, pending, bin, env, run, start, lockFailures, json, rememberWatchdog, stopWatchdog,
     originalConfig, originalLua, monitors, live,
     async ok(...args) { const result = await run(...args); assert.equal(result.code, 0, result.stderr); return result; },
     async unchanged() {
@@ -760,11 +798,13 @@ for (const command of [['scale', 'DP-1', '2'], ['toggle', 'DP-1']]) {
         assert.deepEqual(await f.json(path.join(f.stateDir, 'state.json')), { disabled: [] });
         if (missing) await assert.rejects(readFile(f.generated), { code: 'ENOENT' });
         else assert.equal(await readFile(f.generated, 'utf8'), f.originalLua);
+        // The pre-flight `configerrors -j` snapshots the errors that already
+        // existed, so only errors introduced by this apply can fail it.
         const calls = (await readFile(path.join(f.home, 'calls'), 'utf8')).trim().split('\n')
           .filter(call => call !== 'monitors all -j');
         assert.deepEqual(calls, failure === 'reload'
-          ? ['reload', 'reload', 'configerrors -j']
-          : ['reload', 'configerrors -j', 'reload', 'configerrors -j']);
+          ? ['configerrors -j', 'reload', 'reload', 'configerrors -j']
+          : ['configerrors -j', 'reload', 'configerrors -j', 'reload', 'configerrors -j']);
         const applied = (await readFile(path.join(f.home, 'applied-layouts'), 'utf8')).trim().split('\n').map(JSON.parse);
         assert.equal(applied.length, failure === 'reload' ? 1 : 2);
         if (failure === 'configerrors') {
@@ -930,16 +970,23 @@ for (const [control, command] of [[{ ignoreScale: true }, ['scale', 'Main', '2']
 
 test('resolution and scale trials use exact advertised modes and the shared rollback watchdog', async t => {
   const f = await fixture(t);
+  // Apply once so the generated rules describe every monitor: a footprint
+  // reflow moves neighbours, and the rollback restores the full layout.
+  await f.ok('apply');
+  const appliedConfig = await readFile(f.config, 'utf8');
+  const appliedLua = await readFile(f.generated, 'utf8');
   await f.ok('mode', 'Main', '1920x1080@360.00');
   let pending = await f.json(f.pending);
   assert.equal((await f.json(f.config))[0].mode, '1920x1080@360.00');
   await f.ok('revert', pending.token);
-  await f.unchanged();
+  assert.equal(await readFile(f.config, 'utf8'), appliedConfig);
+  assert.equal(await readFile(f.generated, 'utf8'), appliedLua);
   await f.ok('scale-trial', 'Main', '1.875');
   pending = await f.json(f.pending);
   assert.equal((await f.json(f.config))[0].scale, 1.875);
   await f.ok('revert', pending.token);
-  await f.unchanged();
+  assert.equal(await readFile(f.config, 'utf8'), appliedConfig);
+  assert.equal(await readFile(f.generated, 'utf8'), appliedLua);
   assert.match((await f.run('mode', 'Main', '640x480@999')).stderr, /not an advertised mode/);
 });
 
@@ -1149,9 +1196,11 @@ test('enabling a monitor bounces it so clients re-layout with fresh scale/origin
 
 test('a scale change bounces exactly the changed monitor, not the untouched one', async t => {
   const f = await fixture(t);
-  await f.ok('scale', 'Main', '2');
+  // Scaling the right-hand monitor reflows nothing to its left, so only it
+  // changes position/scale and only it may bounce.
+  await f.ok('scale', 'Side', '2');
   const bounces = (await readFile(path.join(f.home, 'bounces'), 'utf8')).trim().split('\n');
-  assert.deepEqual(bounces, ['DP-1 off', 'DP-1 on']);
+  assert.deepEqual(bounces, ['DP-2 off', 'DP-2 on']);
 });
 
 test('an unchanged apply performs no bounces', async t => {
@@ -1201,6 +1250,9 @@ test('layout verbs refuse bad targets and leave config and layout untouched', as
     [['move', 'DP-1', 'above', 'DP-9'], /unknown monitor: DP-9/],
     [['move', 'DP-1', 'next-to', 'DP-2'], /unknown direction: next-to/],
     [['swap', 'DP-1', 'DP-1'], /cannot swap DP-1 with itself/],
+    [['toggle', ''], /monitor id must not be empty/],
+    [['enable', ''], /monitor id must not be empty/],
+    [['focus', ''], /monitor id must not be empty/],
   ];
   for (const [args, pattern] of cases) {
     const result = await f.run(...args);
@@ -1375,4 +1427,670 @@ test('rotation refuses bad values, unknown, disabled and pending targets without
   assert.equal((await f.run('rotate', 'DP-1', '180')).code, 75);
   await f.ok('revert', (await f.json(f.pending)).token);
   await f.unchanged();
+});
+
+// --- Review fixes: rollback terminal state, safe bounce, Keep window, state integrity
+
+test('pre-existing compositor config errors do not block apply, a trial or its rollback', async t => {
+  const f = await fixture(t, { control: { configerrors: ['pre-existing unrelated error'] } });
+  await f.ok('apply');
+  const appliedLua = await readFile(f.generated, 'utf8');
+  await f.ok('refresh', 'DP-1', '240');
+  const pending = await f.json(f.pending);
+  assert.deepEqual(pending.baselineErrors, ['pre-existing unrelated error']);
+  assert.equal(JSON.parse((await f.ok('state', '--json')).stdout).refreshPending.token, pending.token);
+  await f.ok('revert', pending.token);
+  assert.equal(await readFile(f.config, 'utf8'), f.originalConfig);
+  assert.equal(await readFile(f.generated, 'utf8'), appliedLua);
+  await f.noPending();
+});
+
+test('persistent rollback failure stalls after the attempt cap; state polls stop reloading and revert retries', async t => {
+  const f = await fixture(t);
+  await f.ok('refresh', 'DP-1', '240');
+  const pending = await f.json(f.pending);
+  await f.control({ failure: 'always-reload' });
+  await f.setPending({ ...pending, expiresAt: Math.floor(Date.now() / 1000) - 1 });
+  const reloads = async () => (await readFile(path.join(f.home, 'calls'), 'utf8'))
+    .split('\n').filter(call => call === 'reload').length;
+  const failures = async () => (await readFile(path.join(f.home, 'reload-failures'), 'utf8').catch(() => ''))
+    .trim().split('\n').filter(Boolean).length;
+  // Wait for the recorded terminal state, not just the reload attempts: the
+  // pending file is updated right after each failed reload.
+  await waitFor(async () => {
+    const value = await f.json(f.pending).catch(() => null);
+    return value?.stalled === true;
+  }, 15000);
+  assert.ok(await failures() >= 3);
+  const stalled = await f.json(f.pending);
+  assert.equal(stalled.stalled, true);
+  assert.equal(stalled.rollbackAttempts, 3);
+  assert.equal(stalled.reverting, true);
+  const afterStall = await reloads();
+  await new Promise(resolve => setTimeout(resolve, 2500));
+  assert.equal(await reloads(), afterStall, 'the watchdog must stop reloading once stalled');
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const state = JSON.parse((await f.ok('state', '--json')).stdout);
+    assert.equal(state.refreshPending.reverting, true);
+  }
+  assert.equal(await reloads(), afterStall, 'state polls must not retry a stalled rollback');
+  await f.control({});
+  await f.ok('revert', pending.token);
+  await f.unchanged();
+  await f.noPending();
+});
+
+test('the Keep window starts after reload, verification and bounce complete', async t => {
+  const f = await fixture(t);
+  await f.ok('refresh', 'DP-1', '240');
+  const returned = Math.floor(Date.now() / 1000);
+  const pending = await f.json(f.pending);
+  assert.ok(pending.expiresAt >= returned + 19, `expiresAt ${pending.expiresAt} < return ${returned} + 19`);
+  assert.ok(pending.expiresAt <= returned + 21, `expiresAt ${pending.expiresAt} > return ${returned} + 21`);
+  await f.ok('revert', pending.token);
+});
+
+test('Keep finalizes even when the recovery snapshot is corrupt, oversized or unwritable', async t => {
+  for (const content of ['not json', ' '.repeat(1048577)]) {
+    const f = await fixture(t);
+    await f.ok('refresh', 'DP-1', '240');
+    const pending = await f.json(f.pending);
+    await writeFile(path.join(f.stateDir, 'working-layouts.json'), content);
+    const result = await f.ok('confirm', pending.token);
+    assert.match(result.stderr, /ignoring invalid .*working-layouts\.json/);
+    await f.noPending();
+    assert.equal((await f.json(path.join(f.stateDir, 'working-layouts.json'))).length, 1);
+    assert.equal((await f.json(f.config))[0].mode, '3840x2160@240.00');
+  }
+  // A snapshot that cannot be written must not block Keep either.
+  const f = await fixture(t);
+  await f.ok('refresh', 'DP-1', '240');
+  const pending = await f.json(f.pending);
+  const decoy = path.join(f.home, 'snapshot-decoy');
+  await writeFile(decoy, 'do not touch');
+  await symlink(decoy, path.join(f.stateDir, 'working-layouts.json'));
+  const kept = await f.ok('confirm', pending.token);
+  assert.match(kept.stderr, /recovery snapshot could not be saved/);
+  await f.noPending();
+  assert.equal(await readFile(decoy, 'utf8'), 'do not touch');
+  assert.equal((await f.json(f.config))[0].mode, '3840x2160@240.00');
+});
+
+test('valid JSON with the wrong state shape is ignored with a warning and defaulted', async t => {
+  const f = await fixture(t);
+  const stateFile = path.join(f.stateDir, 'state.json');
+  for (const content of ['[]', '{"disabled":"DP-1"}', '{"disabled":[1]}', 'null']) {
+    await writeFile(stateFile, content);
+    const result = await f.ok('state', '--json');
+    assert.match(result.stderr, /ignoring invalid .*state\.json/, content);
+    assert.equal(JSON.parse(result.stdout).monitors[0].desiredEnabled, true, content);
+  }
+  await writeFile(stateFile, '{"disabled":"DP-1"}');
+  await f.ok('disable', 'DP-2');
+  assert.deepEqual((await f.json(stateFile)).disabled, ['DP-2']);
+  await f.ok('enable', 'DP-2');
+  assert.deepEqual((await f.json(stateFile)).disabled, []);
+});
+
+test('a failing backup producer cannot commit an empty state file', async t => {
+  const f = await fixture(t);
+  await f.ok('refresh', 'DP-1', '240');
+  const pending = await f.json(f.pending);
+  const stateFile = path.join(f.stateDir, 'state.json');
+  const before = await readFile(stateFile, 'utf8');
+  await f.setPending({ ...pending, expiresAt: Math.floor(Date.now() / 1000) - 1, state: '' });
+  const result = await f.run('revert', pending.token);
+  assert.notEqual(result.code, 0);
+  assert.match(result.stderr, /refusing to write empty content/);
+  assert.match(result.stderr, /rollback could not restore both files/);
+  assert.equal(await readFile(stateFile, 'utf8'), before, 'empty state must not be committed');
+  assert.equal(await readFile(f.config, 'utf8'), f.originalConfig);
+  assert.equal(await readFile(f.generated, 'utf8'), f.originalLua);
+  // A repaired record still restores normally.
+  await f.setPending({ ...pending, expiresAt: Math.floor(Date.now() / 1000) - 1 });
+  await f.ok('revert', pending.token);
+  await f.unchanged();
+  await f.noPending();
+});
+
+test('scale-trial refuses a configured mode without a refresh rate instead of awk division by zero', async t => {
+  const monitors = [{ output: 'DP-1', alias: 'Main', mode: '1920x1080', scale: 1, transform: 0, position: '0x0' }];
+  const live = [{ name: 'DP-1', width: 1920, height: 1080, scale: 1, transform: 0, x: 0, y: 0,
+    refreshRate: 60, disabled: false, availableModes: ['1920x1080@60.00Hz'] }];
+  const f = await fixture(t, { monitors, live });
+  const result = await f.run('scale-trial', 'Main', '2');
+  assert.notEqual(result.code, 0);
+  assert.match(result.stderr, /no refresh rate/);
+  assert.doesNotMatch(result.stderr, /division by zero|awk:/);
+  await f.unchanged();
+  await f.noPending();
+});
+
+test('clean scale never exceeds the validator maximum of 5', async t => {
+  const monitors = [{ output: 'DP-1', alias: 'Main', mode: '2256x1504@60', scale: 1, transform: 0, position: '0x0' }];
+  const live = [{ name: 'DP-1', width: 2256, height: 1504, scale: 1, transform: 0, x: 0, y: 0,
+    refreshRate: 60, disabled: false, availableModes: ['2256x1504@60.00Hz'] }];
+  const f = await fixture(t, { monitors, live });
+  const result = await f.ok('scale', 'Main', '5');
+  assert.match(result.stdout, /scale 4\.7/);
+  const scale = (await f.json(f.config))[0].scale;
+  assert.equal(scale, 4.7);
+  assert.ok(scale <= 5, 'a derived scale must stay within the validator range');
+  assert.ok(scale >= 0.25);
+});
+
+test('confirm refuses a pending change with no recorded verification target', async t => {
+  const f = await fixture(t);
+  await f.ok('refresh', 'DP-1', '240');
+  const pending = await f.json(f.pending);
+  assert.ok(Array.isArray(pending.appliedExpected));
+  const { appliedExpected, ...withoutTarget } = pending;
+  await f.setPending(withoutTarget);
+  const result = await f.run('confirm', pending.token);
+  assert.notEqual(result.code, 0);
+  assert.match(result.stderr, /no recorded verification target/);
+  assert.equal((await f.json(f.config))[0].mode, '3840x2160@240.00');
+  // A present-but-malformed target invalidates the whole transaction.
+  await f.setPending({ ...pending, appliedExpected: 'nope' });
+  const bad = await f.run('state', '--json');
+  assert.notEqual(bad.code, 0);
+  assert.match(bad.stderr, /invalid pending refresh transaction/);
+  await f.setPending(pending);
+  await f.ok('revert', pending.token);
+  await f.unchanged();
+  await f.noPending();
+});
+
+test('migrate refuses a layout containing Lua block comments', async t => {
+  const f = await fixture(t);
+  const blockCommented = '-- previous generated layout\n--[[ old rules\n'
+    + 'hl.monitor({ output = "DP-1", mode = "3840x2160@60.00", position = "-1440x100", scale = 1.5, transform = 1 })\n'
+    + ']]\n';
+  await writeFile(f.generated, blockCommented);
+  const result = await f.run('migrate');
+  assert.notEqual(result.code, 0);
+  assert.match(result.stderr, /block comments/);
+  assert.equal(await readFile(f.generated, 'utf8'), blockCommented);
+});
+
+test('usage prints only the usage block, with the current verbs and files', async t => {
+  const f = await fixture(t);
+  const result = await f.run();
+  assert.equal(result.code, 1);
+  const lines = result.stdout.split('\n').filter(line => line.trim());
+  assert.ok(lines.length > 20 && lines.length < 45, `usage block has ${lines.length} lines`);
+  for (const expected of ['state [--json]', 'plan [--json]', 'toggle <id>', 'scale-trial',
+    'rotate <id> <0|90|180|270|next|prev|t0–t7>', 'confirm <token>', 'revert <token>',
+    'apply', 'recover', 'migrate', 'config order', 'night-light.json',
+    'working-layouts.json', 'refresh-pending.json']) {
+    assert.ok(result.stdout.includes(expected), `usage is missing: ${expected}`);
+  }
+  assert.doesNotMatch(result.stdout, /set -euo pipefail|^die\(\)/m);
+});
+
+test('a two-display change bounces one output at a time and never blanks both', async t => {
+  const f = await fixture(t);
+  // `pack` changes both positions in one ordinary apply.
+  await f.ok('pack');
+  const bounces = (await readFile(path.join(f.home, 'bounces'), 'utf8')).trim().split('\n');
+  assert.deepEqual(bounces, ['DP-1 off', 'DP-1 on', 'DP-2 off', 'DP-2 on']);
+  let poweredOff = 0;
+  for (const bounce of bounces) {
+    poweredOff += bounce.endsWith(' off') ? 1 : -1;
+    assert.ok(poweredOff <= 1, `two displays were disabled at once: ${bounces.join(', ')}`);
+  }
+});
+
+test('a single-display scale change skips the client-refresh bounce', async t => {
+  const monitors = [{ output: 'DP-1', alias: 'Main', mode: '1920x1080@60.00', scale: 1, transform: 0, position: '0x0' }];
+  const live = [{ name: 'DP-1', width: 1920, height: 1080, scale: 1, transform: 0, x: 0, y: 0,
+    refreshRate: 60, disabled: false, availableModes: ['1920x1080@60.00Hz'] }];
+  const f = await fixture(t, { monitors, live });
+  await f.ok('scale', 'Main', '2');
+  await assert.rejects(readFile(path.join(f.home, 'bounces')), { code: 'ENOENT' });
+  assert.equal((await f.json(f.config))[0].scale, 2);
+});
+
+test('a failed re-enable after the bounce falls back to a reload and rolls back if that fails', async t => {
+  const f = await fixture(t, { control: { failReenable: 'DP-1', failReloadAt: 2 } });
+  const result = await f.run('scale', 'Main', '2');
+  assert.notEqual(result.code, 0);
+  assert.match(result.stderr, /could not re-enable DP-1/);
+  assert.match(result.stderr, /scale reverted/);
+  assert.deepEqual(await f.json(f.config), f.monitors);
+  assert.equal(await readFile(f.generated, 'utf8'), f.originalLua);
+});
+
+test('a bounce that leaves the wrong layout rolls the change back', async t => {
+  const f = await fixture(t, { control: { bounceShift: 40 } });
+  const result = await f.run('scale', 'Main', '2');
+  assert.notEqual(result.code, 0);
+  assert.match(result.stderr, /layout changed during the client-refresh bounce/);
+  assert.match(result.stderr, /scale reverted/);
+  assert.deepEqual(await f.json(f.config), f.monitors);
+  assert.equal(await readFile(f.generated, 'utf8'), f.originalLua);
+});
+
+test('the watchdog survives an unreadable pending transaction and still rolls back', async t => {
+  const f = await fixture(t);
+  await f.ok('refresh', 'DP-1', '240');
+  const pending = await f.json(f.pending);
+  const { pid } = await f.json(path.join(f.stateDir, 'refresh-watchdog.json'));
+  await writeFile(f.pending, '{}');
+  await new Promise(resolve => setTimeout(resolve, 2500));
+  assert.doesNotThrow(() => process.kill(pid, 0), 'the watchdog must stay alive when pending is unreadable');
+  await f.setPending({ ...pending, expiresAt: Math.floor(Date.now() / 1000) - 1 });
+  await waitFor(() => readFile(f.pending).then(() => false, error => error.code === 'ENOENT'), 15000);
+  await f.unchanged();
+});
+
+test('the watchdog closes its lock descriptor on a busy-lock retry instead of leaking FDs', async t => {
+  const f = await fixture(t);
+  await f.ok('refresh', 'DP-1', '240');
+  const pending = await f.json(f.pending);
+  await f.stopWatchdog();
+  const holder = spawn('/usr/bin/flock', ['-x', path.join(f.stateDir, 'lock'), 'sleep', '20'], { stdio: 'ignore' });
+  t.after(() => { try { holder.kill('SIGKILL'); } catch {} });
+  await new Promise(resolve => setTimeout(resolve, 300));
+  const watchdog = f.start('_refresh-watchdog', pending.token);
+  t.after(() => { try { watchdog.child.kill('SIGKILL'); } catch {} });
+  // The first lock attempt opens the descriptor and blocks on the busy lock.
+  await waitFor(async () => (await f.lockFailures(watchdog.child.pid)) >= 1, 8000);
+  // After that attempt fails it must close the descriptor, not accumulate one
+  // per retry; the next attempt opens a fresh one a second later.
+  await waitFor(async () => (await f.lockFailures(watchdog.child.pid)) === 0, 10000);
+  watchdog.child.kill('SIGKILL');
+  holder.kill('SIGKILL');
+  await watchdog.done.catch(() => {});
+});
+
+test('a NEW compositor config error still fails apply even when errors pre-existed', async t => {
+  const f = await fixture(t, {
+    control: { configerrors: ['pre-existing unrelated error'], newConfigerrors: ['introduced by this apply'] },
+  });
+  const result = await f.run('scale', 'Main', '2');
+  assert.notEqual(result.code, 0);
+  assert.match(result.stderr, /compositor configerrors: .*introduced by this apply/);
+  assert.match(result.stderr, /scale reverted/);
+  assert.deepEqual(await f.json(f.config), f.monitors);
+  assert.equal(await readFile(f.generated, 'utf8'), f.originalLua);
+  await f.noPending();
+});
+
+test('a NEW compositor error during rollback fails the rollback instead of being accepted', async t => {
+  const f = await fixture(t, { control: { configerrors: ['pre-existing unrelated error'] } });
+  await f.ok('refresh', 'DP-1', '240');
+  const pending = await f.json(f.pending);
+  assert.deepEqual(pending.baselineErrors, ['pre-existing unrelated error']);
+  await f.control({ configerrors: ['pre-existing unrelated error', 'new error during rollback'] });
+  const failed = await f.run('revert', pending.token);
+  assert.notEqual(failed.code, 0);
+  assert.match(failed.stderr, /previous files restored, but rollback reload failed/);
+  assert.equal((await f.json(f.pending)).reverting, true);
+  await f.control({ configerrors: ['pre-existing unrelated error'] });
+  await f.ok('revert', pending.token);
+  await f.unchanged();
+  await f.noPending();
+});
+
+// --- Review round 2: identity reconciliation, footprint reflow, rotation search, move/swap
+
+test('identity reconciliation rebinds swapped connectors and moves off-state with the monitor', async t => {
+  const identityA = { make: 'Dell', model: 'U2720Q', serial: 'AAA' };
+  const identityB = { make: 'LG', model: '27GN950', serial: 'BBB' };
+  const monitors = [
+    { output: 'DP-1', alias: 'Main', mode: 'preferred', mode_w: 3840, mode_h: 2160,
+      scale: 1.5, transform: 1, position: '-1440x100', identity: identityA },
+    { output: 'DP-2', alias: 'Side', mode: '1920x1080@60', scale: 1, transform: 0,
+      position: '0x0', identity: identityB },
+  ];
+  const live = [
+    { name: 'DP-1', width: 1920, height: 1080, scale: 1, transform: 0, x: 0, y: 0,
+      refreshRate: 60, disabled: false, availableModes: ['1920x1080@60.00Hz'], ...identityB },
+    { name: 'DP-2', width: 3840, height: 2160, scale: 1.5, transform: 1, x: -1440, y: 100,
+      refreshRate: 60, disabled: false, availableModes: advertised, ...identityA },
+  ];
+  const f = await fixture(t, { monitors, live, disabled: ['DP-1'] });
+  const state = JSON.parse((await f.ok('state', '--json')).stdout);
+  assert.equal(state.monitors.length, 2);
+  assert.equal(state.monitors[0].output, 'DP-2', 'A now lives on DP-2');
+  assert.equal(state.monitors[0].alias, 'Main', 'settings follow the monitor');
+  assert.equal(state.monitors[0].configuredScale, 1.5);
+  assert.equal(state.monitors[0].desiredEnabled, false, 'off-state follows the monitor');
+  assert.equal(state.monitors[1].output, 'DP-1');
+  assert.equal(state.monitors[1].alias, 'Side');
+  const cfg = await f.json(f.config);
+  assert.deepEqual(cfg.map(m => m.output), ['DP-2', 'DP-1']);
+  assert.equal(cfg[0].previousOutput, undefined, 'rebind markers are cleaned up');
+  assert.deepEqual((await f.json(path.join(f.stateDir, 'state.json'))).disabled, ['DP-2']);
+  await f.ok('apply');
+  assert.match(await readFile(f.generated, 'utf8'), /output = "DP-2", disabled = true/);
+});
+
+test('a different monitor on a known connector is re-keyed instead of erroring', async t => {
+  const oldIdentity = { make: 'Dell', model: 'U2720Q', serial: 'AAA' };
+  const newIdentity = { make: 'LG', model: '27GN950', serial: 'CCC' };
+  const monitors = [{ output: 'DP-1', alias: 'Main', mode: '1920x1080@60', scale: 1,
+    transform: 0, position: '0x0', identity: oldIdentity }];
+  const live = [{ name: 'DP-1', width: 1920, height: 1080, scale: 1, transform: 0,
+    x: 0, y: 0, refreshRate: 60, disabled: false,
+    availableModes: ['1920x1080@60.00Hz'], ...newIdentity }];
+  const f = await fixture(t, { monitors, live });
+  const state = JSON.parse((await f.ok('state', '--json')).stdout);
+  assert.equal(state.monitors[0].output, 'DP-1');
+  assert.equal(state.monitors[0].alias, 'Main', 'layout settings are kept');
+  assert.deepEqual((await f.json(f.config))[0].identity, newIdentity);
+  // The panel stays usable and the replacement monitor is applied.
+  await f.ok('apply');
+  assert.equal((await f.json(path.join(f.home, 'live.json')))[0].width, 1920);
+});
+
+test('identical monitors sharing one identity fall back to connector matching without error', async t => {
+  const identity = { make: 'Acer', model: 'PE270K', serial: 'DUPLICATE' };
+  const monitors = row(2);
+  monitors[0].identity = identity;
+  monitors[1].identity = identity;
+  const live = liveOf(monitors).map(m => ({ ...m, ...identity }));
+  const f = await fixture(t, { monitors, live });
+  const state = JSON.parse((await f.ok('state', '--json')).stdout);
+  assert.equal(state.monitors.length, 2);
+  assert.deepEqual(state.monitors.map(m => m.output), ['DP-1', 'DP-2']);
+  assert.deepEqual((await f.json(f.config)).map(m => m.identity), [identity, identity]);
+  await f.ok('apply');
+});
+
+test('a row footprint grow reflows neighbours instead of refusing', async t => {
+  const monitors = row(3);
+  const f = await fixture(t, { monitors, live: liveOf(monitors) });
+  await f.ok('scale', '1', '0.5');
+  const cfg = await f.json(f.config);
+  assert.equal(cfg[0].scale, 0.5);
+  assert.deepEqual(cfg.map(m => m.position), ['0x-540', '3840x0', '5760x0']);
+  const liveNow = await f.json(path.join(f.home, 'live.json'));
+  assert.deepEqual(liveNow.map(m => m.x), [0, 3840, 5760]);
+  assert.deepEqual(JSON.parse((await f.ok('state', '--json')).stdout).overlaps, []);
+});
+
+test('a row footprint shrink keeps the edges touching', async t => {
+  const monitors = row(3);
+  const f = await fixture(t, { monitors, live: liveOf(monitors) });
+  await f.ok('scale', '1', '2');
+  const cfg = await f.json(f.config);
+  assert.deepEqual(cfg.map(m => m.position), ['0x270', '960x0', '2880x0']);
+  const liveNow = await f.json(path.join(f.home, 'live.json'));
+  assert.deepEqual(liveNow.map(m => m.x), [0, 960, 2880]);
+  assert.deepEqual(JSON.parse((await f.ok('state', '--json')).stdout).overlaps, []);
+});
+
+test('a column footprint change keeps the top edge and slides lower desktops', async t => {
+  const monitors = [
+    { output: 'DP-1', mode: '1920x1080@60.00', scale: 1, transform: 0, position: '0x0' },
+    { output: 'DP-2', mode: '1920x1080@60.00', scale: 1, transform: 0, position: '0x1080' },
+  ];
+  const f = await fixture(t, { monitors, live: liveOf(monitors) });
+  await f.ok('scale', '2', '2');
+  const cfg = await f.json(f.config);
+  assert.deepEqual(cfg.map(m => m.position), ['0x0', '480x1080']);
+  const liveNow = await f.json(path.join(f.home, 'live.json'));
+  assert.deepEqual([liveNow[1].x, liveNow[1].y], [480, 1080]);
+  assert.deepEqual(JSON.parse((await f.ok('state', '--json')).stdout).overlaps, []);
+});
+
+test('an L-shaped footprint change falls back to a connected free edge', async t => {
+  const monitors = [
+    { output: 'DP-1', mode: '1920x1080@60.00', scale: 1, transform: 0, position: '0x0' },
+    { output: 'DP-2', mode: '1920x1080@60.00', scale: 1, transform: 0, position: '1920x0' },
+    { output: 'DP-3', mode: '1920x1080@60.00', scale: 1, transform: 0, position: '0x1080' },
+  ];
+  const f = await fixture(t, { monitors, live: liveOf(monitors) });
+  await f.ok('scale', '3', '0.5');
+  const state = JSON.parse((await f.ok('state', '--json')).stdout);
+  assert.deepEqual(state.overlaps, []);
+  const liveNow = await f.json(path.join(f.home, 'live.json'));
+  const touching = (a, b) => ((a.x + a.width === b.x || b.x + b.width === a.x)
+      && Math.min(a.y + a.height, b.y + b.height) > Math.max(a.y, b.y))
+    || ((a.y + a.height === b.y || b.y + b.height === a.y)
+      && Math.min(a.x + a.width, b.x + b.width) > Math.max(a.x, b.x));
+  for (const monitor of liveNow) {
+    assert.ok(liveNow.some(other => other !== monitor && touching(monitor, other)),
+      `${monitor.name} must touch another display`);
+  }
+});
+
+test('a footprint change for a monitor with no active geometry is refused without writes', async t => {
+  const f = await fixture(t, { disabled: ['DP-2'] });
+  const result = await f.run('scale', 'DP-2', '2');
+  assert.notEqual(result.code, 0);
+  assert.match(result.stderr, /no active geometry/);
+  assert.deepEqual(await f.json(f.config), f.monitors);
+  assert.equal(await readFile(f.generated, 'utf8'), f.originalLua);
+});
+
+test('a single-monitor footprint change succeeds without moving anything', async t => {
+  const monitors = [{ output: 'DP-1', mode: '1920x1080@60.00', scale: 1, transform: 0, position: '0x0' }];
+  const live = [{ name: 'DP-1', width: 1920, height: 1080, scale: 1, transform: 0, x: 0, y: 0,
+    refreshRate: 60, disabled: false, availableModes: ['1920x1080@60.00Hz'] }];
+  const f = await fixture(t, { monitors, live });
+  await f.ok('scale', '1', '2');
+  assert.deepEqual((await f.json(f.config))[0].position, '0x0');
+  assert.deepEqual([(await f.json(path.join(f.home, 'live.json')))[0].x, 0], [0, 0]);
+});
+
+test('an unclean hand-edited scale is normalised before apply', async t => {
+  const monitors = [{ output: 'DP-1', alias: 'Main', mode: 'preferred', mode_w: 3840, mode_h: 2160,
+    scale: 1.333, transform: 0, position: '0x0' }];
+  const live = [{ name: 'DP-1', width: 3840, height: 2160, scale: 1.333, transform: 0, x: 0, y: 0,
+    refreshRate: 60, disabled: false, availableModes: advertised }];
+  const f = await fixture(t, { monitors, live });
+  const state = await f.ok('state', '--json');
+  assert.match(state.stderr, /not a clean Hyprland value/);
+  assert.equal((await f.json(f.config))[0].scale, 1.33333);
+  await f.ok('apply');
+  assert.equal((await f.json(path.join(f.home, 'live.json')))[0].scale, 1.33333);
+});
+
+test('a non-advertised explicit mode falls back to preferred and does not block other outputs', async t => {
+  const monitors = [
+    { output: 'DP-1', alias: 'Main', mode: 'preferred', mode_w: 3840, mode_h: 2160,
+      scale: 1, transform: 0, position: '0x0' },
+    { output: 'DP-2', alias: 'Side', mode: '2560x1440@144', scale: 1, transform: 0, position: '3840x0' },
+  ];
+  const live = [
+    { name: 'DP-1', width: 3840, height: 2160, scale: 1, transform: 0, x: 0, y: 0,
+      refreshRate: 60, disabled: false, availableModes: advertised },
+    { name: 'DP-2', width: 1920, height: 1080, scale: 1, transform: 0, x: 0, y: 0,
+      refreshRate: 60, disabled: false, availableModes: ['1920x1080@60.00Hz'] },
+  ];
+  const f = await fixture(t, { monitors, live });
+  const result = await f.ok('apply');
+  assert.match(result.stderr, /does not advertise 2560x1440/);
+  const cfg = await f.json(f.config);
+  assert.equal(cfg[0].mode, 'preferred');
+  assert.equal(cfg[1].mode, 'preferred');
+  const liveNow = await f.json(path.join(f.home, 'live.json'));
+  assert.equal(liveNow[0].width, 3840);
+  assert.equal(liveNow[1].width, 1920);
+});
+
+test('an explicit mode with an unadvertised rate is mapped to the nearest advertised rate', async t => {
+  const monitors = [
+    { output: 'DP-1', alias: 'Main', mode: 'preferred', mode_w: 3840, mode_h: 2160,
+      scale: 1, transform: 0, position: '0x0' },
+    { output: 'DP-2', alias: 'Side', mode: '1920x1080@144', scale: 1, transform: 0, position: '3840x0' },
+  ];
+  const live = [
+    { name: 'DP-1', width: 3840, height: 2160, scale: 1, transform: 0, x: 0, y: 0,
+      refreshRate: 60, disabled: false, availableModes: advertised },
+    { name: 'DP-2', width: 1920, height: 1080, scale: 1, transform: 0, x: 0, y: 0,
+      refreshRate: 60, disabled: false, availableModes: ['1920x1080@60.00Hz'] },
+  ];
+  const f = await fixture(t, { monitors, live });
+  const result = await f.ok('apply');
+  assert.match(result.stderr, /does not advertise mode 1920x1080@144; using advertised mode 1920x1080@60\.00/);
+  assert.equal((await f.json(f.config))[1].mode, '1920x1080@60.00');
+  assert.equal((await f.json(path.join(f.home, 'live.json')))[1].refreshRate, 60);
+});
+
+test('relative move pins every resolved box so followers cannot re-pack away', async t => {
+  const monitors = row(3);
+  const f = await fixture(t, { monitors, live: liveOf(monitors) });
+  const result = await f.ok('move', '1', 'below', '2');
+  assert.match(result.stdout, /DP-1\) at 1920x1080/);
+  const cfg = await f.json(f.config);
+  assert.deepEqual(cfg.map(m => m.position), ['1920x1080', '1920x0', '3840x0']);
+  const liveNow = await f.json(path.join(f.home, 'live.json'));
+  assert.deepEqual(liveNow.map(m => [m.x, m.y]), [[1920, 1080], [1920, 0], [3840, 0]]);
+  assert.deepEqual(JSON.parse((await f.ok('state', '--json')).stdout).overlaps, []);
+});
+
+test('a relative move that would disconnect the layout is refused without writes', async t => {
+  const monitors = row(3);
+  const f = await fixture(t, { monitors, live: liveOf(monitors) });
+  const result = await f.run('move', '2', 'left-of', '1');
+  assert.notEqual(result.code, 0);
+  assert.match(result.stderr, /edges must touch/);
+  assert.deepEqual(await f.json(f.config), f.monitors);
+  assert.equal(await readFile(f.generated, 'utf8'), f.originalLua);
+});
+
+test('swap with pinned neighbours clears every pin and packs a valid row', async t => {
+  const monitors = [
+    { output: 'DP-1', mode: '1920x1080@60.00', scale: 1, transform: 0, position: '0x0' },
+    { output: 'DP-2', mode: '1920x1080@60.00', scale: 1, transform: 0, position: '1920x0' },
+    { output: 'DP-3', mode: '2560x1440@60.00', scale: 1, transform: 0, position: '3840x0' },
+  ];
+  const live = [
+    { name: 'DP-1', width: 1920, height: 1080, scale: 1, transform: 0, x: 0, y: 0,
+      refreshRate: 60, disabled: false, availableModes: ['1920x1080@60.00Hz'] },
+    { name: 'DP-2', width: 1920, height: 1080, scale: 1, transform: 0, x: 1920, y: 0,
+      refreshRate: 60, disabled: false, availableModes: ['1920x1080@60.00Hz'] },
+    { name: 'DP-3', width: 2560, height: 1440, scale: 1, transform: 0, x: 3840, y: 0,
+      refreshRate: 60, disabled: false, availableModes: ['2560x1440@60.00Hz'] },
+  ];
+  const f = await fixture(t, { monitors, live });
+  const result = await f.ok('swap', '1', '3');
+  assert.match(result.stdout, /all pins cleared/);
+  const cfg = await f.json(f.config);
+  assert.deepEqual(cfg.map(m => m.output), ['DP-3', 'DP-2', 'DP-1']);
+  assert.ok(cfg.every(m => !('position' in m)), 'every pin is cleared');
+  const liveNow = await f.json(path.join(f.home, 'live.json'));
+  const x = Object.fromEntries(liveNow.map(m => [m.name, m.x]));
+  assert.deepEqual(x, { 'DP-3': 0, 'DP-2': 2560, 'DP-1': 4480 });
+  assert.deepEqual(JSON.parse((await f.ok('state', '--json')).stdout).overlaps, []);
+});
+
+test('rotation searches all free edges and keeps an L-shaped layout connected', async t => {
+  const monitors = [
+    { output: 'DP-1', mode: '1920x1080@60.00', scale: 1, transform: 0, position: '0x0' },
+    { output: 'DP-2', mode: '1920x1080@60.00', scale: 1, transform: 0, position: '1920x0' },
+    { output: 'DP-3', mode: '1920x1080@60.00', scale: 1, transform: 0, position: '0x1080' },
+  ];
+  const f = await rotationFixture(t, { monitors, live: liveOf(monitors) });
+  const result = await f.ok('rotate', '1', '90');
+  assert.match(result.stdout, /DP-1 refresh rotation:1 pending/);
+  assert.deepEqual(JSON.parse((await f.ok('state', '--json')).stdout).overlaps, []);
+  const liveNow = await f.json(path.join(f.home, 'live.json'));
+  const rotated = liveNow.find(m => m.name === 'DP-1');
+  assert.equal(rotated.transform, 1);
+  // The overlapping centre pivot must have been rejected for a connected spot.
+  assert.notDeepEqual([rotated.x, rotated.y], [420, -420]);
+  const logical = monitor => {
+    const width = (monitor.transform % 2 === 1) ? monitor.height : monitor.width;
+    const height = (monitor.transform % 2 === 1) ? monitor.width : monitor.height;
+    return { name: monitor.name, x: monitor.x, y: monitor.y,
+      width: Math.floor(width / (monitor.scale || 1) + 0.5),
+      height: Math.floor(height / (monitor.scale || 1) + 0.5) };
+  };
+  const boxes = liveNow.map(logical);
+  const touching = (a, b) => ((a.x + a.width === b.x || b.x + b.width === a.x)
+      && Math.min(a.y + a.height, b.y + b.height) > Math.max(a.y, b.y))
+    || ((a.y + a.height === b.y || b.y + b.height === a.y)
+      && Math.min(a.x + a.width, b.x + b.width) > Math.max(a.x, b.x));
+  for (const monitor of boxes) {
+    assert.ok(boxes.some(other => other !== monitor && touching(monitor, other)),
+      `${monitor.name} must touch another display`);
+  }
+  await f.ok('revert', (await f.json(f.pending)).token);
+  await f.unchanged();
+});
+
+test('an unmatched entry whose connector is taken is parked with unique outputs and power intent', async t => {
+  const identityC = { make: 'Old', model: 'C', serial: 'CCC' };
+  const identityA = { make: 'Acer', model: 'A', serial: 'AAA' };
+  const identityD = { make: 'Other', model: 'D', serial: 'DDD' };
+  const monitors = [
+    { output: 'DP-1', alias: 'C', mode: '1920x1080@60.00', scale: 1, transform: 0,
+      position: '0x0', identity: identityC },
+    { output: 'DP-2', alias: 'A', mode: '1920x1080@60.00', scale: 1, transform: 0,
+      position: '1920x0', identity: identityA },
+  ];
+  const live = [
+    { name: 'DP-1', width: 1920, height: 1080, scale: 1, transform: 0, x: 0, y: 0,
+      refreshRate: 60, disabled: false, availableModes: ['1920x1080@60.00Hz'], ...identityA },
+    { name: 'DP-2', width: 1920, height: 1080, scale: 1, transform: 0, x: 1920, y: 0,
+      refreshRate: 60, disabled: false, availableModes: ['1920x1080@60.00Hz'], ...identityD },
+  ];
+  const f = await fixture(t, { monitors, live, disabled: ['DP-1'] });
+  const state = JSON.parse((await f.ok('state', '--json')).stdout);
+  assert.doesNotMatch((await f.run('state', '--json')).stderr, /duplicate monitor outputs/);
+  const outputs = state.monitors.map(m => m.output);
+  assert.equal(new Set(outputs).size, outputs.length, `duplicate outputs: ${outputs.join(', ')}`);
+  const parked = state.monitors.find(m => m.alias === 'C');
+  const moved = state.monitors.find(m => m.alias === 'A');
+  assert.match(parked.output, /^PARKED-/, 'the unmatched entry is parked under a synthetic name');
+  assert.equal(parked.connected, false);
+  assert.equal(parked.desiredEnabled, false, "C's off state follows C");
+  assert.equal(moved.output, 'DP-1');
+  assert.equal(moved.desiredEnabled, true, 'A on DP-1 must stay enabled');
+  assert.equal(state.monitors.find(m => m.output === 'DP-2').connected, true, 'the replacement monitor is appended');
+  const cfg = await f.json(f.config);
+  assert.equal(cfg.find(m => m.alias === 'C').previousOutput, undefined, 'parking markers are cleaned up');
+  assert.deepEqual((await f.json(path.join(f.stateDir, 'state.json'))).disabled,
+    [cfg.find(m => m.alias === 'C').output]);
+  await f.ok('apply');
+});
+
+test('reconciled configs always have unique output names', async t => {
+  const dup = { make: 'Acer', model: 'PE270K', serial: 'DUP' };
+  const rowMonitors = row(2);
+  const rowLive = liveOf(row(2));
+  const scenarios = [
+    // two identical monitors sharing one identity on their own connectors
+    {
+      monitors: rowMonitors.map(m => ({ ...m, identity: dup })),
+      live: rowLive.map(m => ({ ...m, ...dup })),
+    },
+    // swapped identities between connectors
+    {
+      monitors: [
+        { output: 'DP-1', mode: '1920x1080@60.00', scale: 1, transform: 0, position: '0x0',
+          identity: { make: 'A', model: 'A', serial: 'AAA' } },
+        { output: 'DP-2', mode: '1920x1080@60.00', scale: 1, transform: 0, position: '1920x0',
+          identity: { make: 'B', model: 'B', serial: 'BBB' } },
+      ],
+      live: [
+        { name: 'DP-1', width: 1920, height: 1080, scale: 1, transform: 0, x: 0, y: 0,
+          refreshRate: 60, disabled: false, availableModes: ['1920x1080@60.00Hz'],
+          make: 'B', model: 'B', serial: 'BBB' },
+        { name: 'DP-2', width: 1920, height: 1080, scale: 1, transform: 0, x: 1920, y: 0,
+          refreshRate: 60, disabled: false, availableModes: ['1920x1080@60.00Hz'],
+          make: 'A', model: 'A', serial: 'AAA' },
+      ],
+    },
+    // unplugged entry plus a new monitor
+    {
+      monitors: [{ output: 'DP-1', mode: '1920x1080@60.00', scale: 1, transform: 0,
+        position: '0x0', identity: { make: 'A', model: 'A', serial: 'AAA' } }],
+      live: [{ name: 'DP-9', width: 1920, height: 1080, scale: 1, transform: 0, x: 0, y: 0,
+        refreshRate: 60, disabled: false, availableModes: ['1920x1080@60.00Hz'],
+        make: 'N', model: 'N', serial: 'NNN' }],
+    },
+  ];
+  for (const scenario of scenarios) {
+    const f = await fixture(t, scenario);
+    const result = await f.ok('state', '--json');
+    assert.doesNotMatch(result.stderr, /duplicate monitor outputs/);
+    const outputs = JSON.parse(result.stdout).monitors.map(m => m.output);
+    assert.equal(new Set(outputs).size, outputs.length, `duplicate outputs: ${outputs.join(', ')}`);
+  }
 });

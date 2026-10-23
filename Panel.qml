@@ -30,8 +30,10 @@ Panel {
   readonly property var focusedMeta: switcherMeta[focusedMonitor] || ({})
   property var nightLightStates: ({})
   property bool nightLightReady: false
+  property bool nightLightHalted: false
   property bool nightLightBusy: false
   property string nightLightError: ""
+  property string nightLightServiceError: ""
   readonly property var galleryMonitors: displays.filter(function(m) { return m.connected }).map(function(m) {
     return Object.assign({}, m, {nightLight: root.nightLightStates[m.output] || ({enabled: false, active: false, available: false, temperature: 4000})})
   })
@@ -47,6 +49,8 @@ Panel {
   property string actionTarget: ""
   property string actionNotice: ""
   property string noticeKind: ""
+  property string migrateNotice: ""
+  property bool migrateRetry: false
   property bool sharedActionRunning: false
   property var readTicket: null
   property bool refreshQueued: false
@@ -85,6 +89,30 @@ Panel {
     switcherProc.running = true
   }
 
+  // Any screen can ask the IPC owner to bring Night Light back after a failure;
+  // clearing the halt re-arms the bound Process.running property.
+  function restartNightLight() {
+    if (!root.ipcOwner) return false
+    nightLightHalted = false
+    nightLightStartWatch.restart()
+    return true
+  }
+
+  // One-time boot-guard migration, run by the IPC owner only. A pending trial
+  // makes it exit 75; retry it when the trial clears or the panel reopens.
+  function runMigrate() {
+    if (migrateProc.running) { migrateRetry = true; return }
+    migrateRetry = false
+    migrateProc.running = true
+  }
+
+  // Any screen may ask the owner to retry a migration a pending trial deferred.
+  function retryMigrate() {
+    if (!root.ipcOwner || root.refreshPending !== null) return false
+    runMigrate()
+    return true
+  }
+
   function acceptSnapshot(state) {
     var map = {}, focused = ""
     state.monitors.forEach(function(m) { map[m.output] = m; if (m.focused) focused = m.output })
@@ -95,19 +123,25 @@ Panel {
     stateError = ""
     var pending = state.refreshPending || null
     if (JSON.stringify(pending) !== JSON.stringify(refreshPending)) {
+      var hadPending = refreshPending !== null
       refreshPending = pending
-      if (pending && pending.kind === "arrangement") arranging = true
+      // Arrange hides the gallery that carries Keep/Revert; a trial of another
+      // kind (recovery, rotation, resolution) must leave Arrange to show it.
+      arranging = Model.arrangingForPending(arranging, pending)
       if (pending) { focusSection = "confirmation"; selectedIndex = 0; cursorActive = true }
+      if (hadPending && !pending && migrateRetry) runMigrate()
     }
     // A blocked second action is a transient status, not an error to leave behind.
     if (noticeKind === "pending" && !pending) { actionNotice = ""; noticeKind = "" }
     refreshClock = Date.now() / 1000
-    refreshBrightness()
+    // Closed panels must not start a DDC brightness read on every shared snapshot.
+    if (opened) refreshBrightness()
   }
 
   function acceptNightLight(state) {
     nightLightReady = state.ready === true
     nightLightStates = state.monitors || ({})
+    nightLightServiceError = state.error || ""
     var errors = Object.keys(nightLightStates).filter(function(name) { return nightLightStates[name].error })
       .map(function(name) { return name + ": " + nightLightStates[name].error })
     nightLightError = [state.error || ""].concat(errors).filter(function(message) { return message }).join("\n")
@@ -126,7 +160,7 @@ Panel {
     if (!focusedMonitor || !focusedMeta.usable || brightnessProc.running || setBrightnessProc.running || brightnessDebounce.running) return
     brightnessReadTarget = focusedMonitor
     brightnessProc.command = ["bash", "-o", "pipefail", "-c",
-      "omarchy-brightness-display --monitor \"$1\" 2>/dev/null | head -c 65536", "monitor-switcher", brightnessReadTarget]
+      "timeout -k 1 5 omarchy-brightness-display --monitor \"$1\" 2>/dev/null | head -c 65536", "monitor-switcher", brightnessReadTarget]
     brightnessProc.running = true
   }
 
@@ -212,9 +246,12 @@ Panel {
       selectedIndex += dy
       return
     }
-    var index = Math.max(0, Math.min(visibleSections.length - 1, visibleSections.indexOf(focusSection) + dy))
-    focusSection = visibleSections[index]
-    selectedIndex = dy < 0 ? sectionCount(focusSection) - 1 : 0
+    // Only reset the selection when the section actually changes: Up on the
+    // confirmation row keeps the Revert default instead of selecting Keep.
+    var target = Model.sectionCursor(visibleSections, focusSection, selectedIndex, dy,
+      visibleSections.map(function(section) { return sectionCount(section) }))
+    focusSection = target.section
+    selectedIndex = target.index
   }
   function activateCursor() {
     if (gallery.editorOutput) { gallery.applyEditor(); return }
@@ -269,7 +306,7 @@ Panel {
     return JSON.stringify({brightness: brightnessPercent, brightnessAvailable: brightnessAvailable,
       focusedMonitor: focusedMonitor, scale: focusedMeta.scale, refreshRate: focusedMeta.refreshRate,
       refreshPending: refreshPending, actionError: actionError, actionNotice: actionNotice,
-      brightnessError: brightnessError, textSizeError: textSizeError,
+      brightnessError: brightnessError, textSizeError: textSizeError, migrateNotice: migrateNotice,
       nightLight: nightLightStates, nightLightError: nightLightError, nightLightReady: nightLightReady,
       actionRunning: sharedActionRunning, stateError: stateError, displays: displays,
       ui: {arranging: arranging, focusSection: focusSection, selectedIndex: selectedIndex,
@@ -282,7 +319,13 @@ Panel {
   IpcHandler {
     enabled: root.ipcOwner
     target: root.ipcTarget
-    function brightness(percent: string): string { var p = root.ipcPanel(); p.setBrightness(Number(percent)); return "got " + p.brightnessPercent }
+    function brightness(percent: string): string {
+      var request = Model.parseBrightness(percent)
+      if (request.error !== "") return request.error
+      var p = root.ipcPanel()
+      p.setBrightness(request.percent)
+      return "got " + p.brightnessPercent
+    }
     function state(): string { return root.ipcPanel().stateIpc() }
     function open() { root.ipcPanel().open() }
     function close() { root.ipcPanel().close() }
@@ -291,11 +334,16 @@ Panel {
     function hide() { root.ipcPanel().close() }
   }
 
-  Component.onCompleted: { PanelRegistry.register(root); migrateProc.running = true; refresh() }
+  Component.onCompleted: {
+    PanelRegistry.register(root)
+    // The boot-guard migration touches one shared file: only its IPC owner runs it.
+    if (root.ipcOwner) migrateProc.running = true
+    refresh()
+  }
   Component.onDestruction: PanelRegistry.unregister(root)
   readonly property int enabledScreenCount: Quickshell.screens.length
   onEnabledScreenCountChanged: refresh()
-  onLiveFocusedNameChanged: refresh()
+  onLiveFocusedNameChanged: if (root.opened) refresh()
   onVisibleSectionsChanged: clampCursor()
   onShortcutsExpandedChanged: {
     if (shortcutsExpanded) shortcutScroll.restart()
@@ -306,21 +354,40 @@ Panel {
     brightnessSetQueued = false
     brightnessAvailable = false
   }
+  onIpcOwnerChanged: {
+    if (!root.ipcOwner) return
+    // A previous owner's halted service is gone; a new owner retries at once.
+    root.nightLightHalted = false
+    if (root.opened) nightLightStartWatch.restart()
+    if (root.migrateRetry) root.retryMigrate()
+  }
   onOpenedChanged: {
     if (opened) {
-      if (root.ipcOwner && !nightLightProc.running) nightLightProc.running = true
+      // "Reopen the panel to retry" must work from any screen: ask the owner.
+      if (!root.nightLightReady) {
+        if (root.ipcOwner) root.restartNightLight()
+        else PanelRegistry.restartNightLight()
+      }
       nightLightStartWatch.restart()
       PanelRegistry.synchronize()
       focusSection = refreshPending ? "confirmation" : arranging ? "arrangement" : galleryMonitors.length ? "monitors" : "textsize"
       selectedIndex = refreshPending ? 0 : Math.max(0, galleryMonitors.findIndex(function(m) { return m.output === root.focusedMonitor }))
-      cursorActive = false
+      // A trial that survived the reopen must accept its first Enter/Space.
+      cursorActive = refreshPending !== null
+      refreshClock = Date.now() / 1000
+      if (root.migrateRetry) {
+        if (root.ipcOwner) root.retryMigrate()
+        else PanelRegistry.retryMigrate()
+      }
     } else { gallery.closeEditor(); shortcutsExpanded = false }
   }
 
   Process {
     id: nightLightProc
     command: ["python3", Qt.resolvedUrl("bin/monitor-nightlight.py").toString().replace(/^file:\/\//, "")]
-    running: root.ipcOwner
+    // Halting stops the service without breaking this binding; a panel reopen
+    // clears the flag so the bound property restarts it.
+    running: root.ipcOwner && !root.nightLightHalted
     stdinEnabled: true
     stdout: SplitParser {
       onRead: function(data) {
@@ -328,15 +395,22 @@ Panel {
         catch (error) { PanelRegistry.publishNightLight({ready: false, monitors: {}, error: "Could not read Night Light state."}) }
       }
     }
-    onExited: if (root.ipcOwner) PanelRegistry.publishNightLight({ready: false, monitors: {}, error: "Night Light stopped. Reopen the panel to retry."})
+    onExited: if (root.ipcOwner) {
+      root.nightLightHalted = true
+      PanelRegistry.publishNightLight({ready: false, monitors: {},
+        error: Model.nightLightFailureMessage(root.nightLightServiceError, "Night Light stopped. Reopen the panel to retry.")})
+    }
   }
   // Quickshell does not emit exited on FailedToStart (e.g. missing python3):
   // detect a service that never came up instead of leaving chips silently dead.
   Timer {
     id: nightLightStartWatch
     interval: 4000
-    onTriggered: if (root.ipcOwner && !nightLightReady)
-      PanelRegistry.publishNightLight({ready: false, monitors: {}, error: "Night Light could not start (is python3 available?)"})
+    onTriggered: if (root.ipcOwner && !nightLightReady) {
+      root.nightLightHalted = true
+      PanelRegistry.publishNightLight({ready: false, monitors: {},
+        error: Model.nightLightFailureMessage(root.nightLightServiceError, "Night Light could not start (is python3 available?)")})
+    }
   }
 
   Process {
@@ -365,9 +439,16 @@ Panel {
   }
   // One-time, idempotent upgrade of a pre-3.2.2 layout file: adds the boot
   // guard without changing the layout or reloading Hyprland. A no-op once done.
+  // Refusals are surfaced as non-blocking text; exit 75 is retried later.
   Process {
     id: migrateProc
-    command: ["bash", "-c", "timeout -k 1 15 \"$1\" migrate > /dev/null 2>&1", "monitor-switcher", root.scriptPath]
+    command: ["bash", "-o", "pipefail", "-c", "timeout -k 1 15 \"$1\" migrate > /dev/null", "monitor-switcher", root.scriptPath]
+    stderr: StdioCollector { id: migrateErrors; waitForEnd: true }
+    onExited: function(exitCode, exitStatus) {
+      var feedback = Model.migrateFeedback(exitCode, migrateErrors.text, exitStatus !== 0)
+      root.migrateNotice = feedback.notice
+      root.migrateRetry = feedback.retry
+    }
   }
   Process {
     id: actionProc
@@ -432,9 +513,10 @@ Panel {
     }
   }
   Timer { interval: 5000; running: root.opened; repeat: true; onTriggered: root.refresh() }
+  // Countdown ticks only while the countdown is visible; closed panels stay idle.
   Timer {
     interval: 1000
-    running: root.refreshPending !== null
+    running: root.opened && root.refreshPending !== null
     repeat: true
     onTriggered: { root.refreshClock = Date.now() / 1000; root.refresh() }
   }
@@ -576,11 +658,22 @@ Panel {
             font.pixelSize: Style.font.caption
           }
 
+          Text {
+            width: parent.width
+            visible: root.migrateNotice !== ""
+            text: root.migrateNotice
+            textFormat: Text.PlainText
+            wrapMode: Text.WrapAnywhere
+            color: Util.alpha(root.bar.foreground, 0.88)
+            font.family: root.uiFontFamily
+            font.pixelSize: Style.font.caption
+          }
+
           SettingChip {
-            visible: root.actionError !== "" || root.brightnessError !== "" || root.textSizeError !== "" || root.nightLightError !== ""
+            visible: root.actionError !== "" || root.brightnessError !== "" || root.textSizeError !== "" || root.nightLightError !== "" || root.migrateNotice !== ""
             text: "Dismiss"
             chevron: false
-            onClicked: { root.actionError = ""; root.brightnessError = ""; root.textSizeError = ""; root.nightLightError = "" }
+            onClicked: { root.actionError = ""; root.brightnessError = ""; root.textSizeError = ""; root.nightLightError = ""; root.migrateNotice = "" }
           }
 
           Text {
@@ -753,7 +846,7 @@ Panel {
               anchors.right: shortcutButton.left
               anchors.rightMargin: Style.space(12)
               anchors.verticalCenter: parent.verticalCenter
-              text: "Keyboard shortcut: Super + Shift + Ctrl + 1…" + Math.max(1, root.displays.length)
+              text: "Suggested shortcut (not bound by default): Super + Shift + Ctrl + 1…" + Math.max(1, root.displays.length)
               color: Util.alpha(root.bar.foreground, 0.88)
               font.family: root.uiFontFamily
               font.pixelSize: Style.font.caption
@@ -790,8 +883,8 @@ Panel {
                   ["Enter", "Apply the preview, or activate the selected Keep/Revert button"],
                   ["Esc", "Return to display settings"]
                 ] : [
-                  ["↑ / ↓ or J / K", "Select a display or control"],
-                  ["← / → or H / L", "Select an option or adjust a slider"],
+                  ["↑ / ↓ or j / k", "Select a display or control"],
+                  ["← / → or h / l", "Select an option or adjust a slider"],
                   ["Enter / Space", "Focus a display or apply the selected option"],
                   ["M / R / S", "Open resolution / refresh rate / scaling settings"],
                   ["T", "Open Night Light temperature for this display"],

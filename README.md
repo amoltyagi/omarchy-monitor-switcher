@@ -3,20 +3,24 @@
 ## Your displays. One place.
 
 Resolution, refresh rate, scale, **rotation**, power and layout for every
-monitor, in one panel for [Omarchy](https://omarchy.org). Every change is a
-verified before you keep it, and reverts by itself if you don't.
+monitor, in one panel for [Omarchy](https://omarchy.org). Resolution, refresh,
+scale, rotation, arrangement and recovery changes are trials: verified before
+you keep them, and reverted by themselves if you don't. Power toggles and CLI
+position edits apply immediately.
 
 *Formerly **Monitor Switcher**. Same plugin ID (`case.monitor-switcher`),
 commands, settings and shortcuts, so updating is seamless.*
 
-**[Install](#install)** · **[Rotate a display](#rotate-a-display)** · [Use the panel](#use-the-panel) · [Keyboard](#keyboard-controls) · [Command line](#command-line) · [What's new in 3.2](RELEASE-NOTES.md)
+**[Install](#install)** · **[Rotate a display](#rotate-a-display)** · [Use the panel](#use-the-panel) · [Keyboard](#keyboard-controls) · [Command line](#command-line) · [What's new in 3.3](RELEASE-NOTES.md)
 
 <a href="preview.png"><img src="preview.png" alt="Monitor Desk open on an Omarchy desktop: MSI and LG in landscape, the Acer in portrait, with resolution, refresh rate, scale, rotation, power, Night Light, brightness and text size." width="1000"></a>
 
 - **Click to edit.** Resolution, refresh and scale sit right on each display.
 - **Turn it portrait.** *New in 3.2:* rotate from the button on each monitor's chin.
 - **Drag to arrange.** Snap screens together to match your desk.
-- **Try it first.** Display changes are verified and revert in 20 seconds unless you keep it.
+- **Try it first.** Resolution, refresh, scale, rotation, arrangement and
+  recovery changes are verified and revert in 20 seconds unless you keep them.
+  Power toggles and CLI position edits apply immediately.
 - **Night Light per monitor.** Warm one screen and leave another in daylight.
 - **Switch it on.** A power toggle under every monitor; the last one is protected.
 - **Recover your desk.** Restore the last verified layout for the monitors you have plugged in.
@@ -83,15 +87,15 @@ Click the monitor icon in the bar to open the panel.
 | Control | Behavior |
 |---|---|
 | Monitor screen | Focus that desktop; editing a setting never changes its target |
-| On/Off switch | Persistently toggle that monitor; the last usable screen is protected |
+| On/Off switch | Persistently toggle that monitor (applied immediately); the last usable screen is protected |
 | Rotation button (chin) | Choose landscape, portrait (either way) or upside down, then Keep within 20 seconds |
 | Resolution / Hz / scale chip | Click, choose a supported value, then Keep within 20 seconds |
-| Arrange… | Preview positions by dragging or using placement buttons, then Apply |
+| Arrange… | Preview positions by dragging or using placement buttons, then Apply (a 20-second trial) |
 | Night Light | Open a menu anchored to its toggle (above when space is tight); choose Off or 2500–5000 K while monitor details remain visible |
 | Restore working layout… | Under More shortcuts; preview the last verified layout for this connected monitor combination |
 | Brightness | Adjust the focused monitor when brightness control is available |
 | Text size | Adjust shell/GTK text size through Omarchy's text-size command |
-| More shortcuts | Expand optional keyboard guidance; `?` also toggles it |
+| More shortcuts | Expand optional keyboard guidance and the suggested toggle shortcut; `?` also toggles it |
 | Wheel/touchpad scroll | Scroll the panel without changing values |
 
 The gallery fits the host screen in logical coordinates and wraps to fewer columns
@@ -103,16 +107,26 @@ row, the switcher reopens its slot and shifts monitors to its right. For example
 after joining 1 and 3, enabling 2 restores the 1–2–3 row. For other arrangements,
 it uses the nearest free adjoining edge. Failed changes restore the previous
 configuration; explicit overlapping arrangement edits are still rejected.
+Changing a monitor's scale or resolution reflows its row or column so
+neighbouring edges stay touching; if no valid layout exists, the change is
+refused before anything is written.
 
 Each chip targets its own monitor, even when another desktop has focus.
 Brightness targets the focused monitor. Hz describes the compositor's display
 mode, **not measured application FPS**. Off/modeless screens identify saved
 settings explicitly instead of presenting them as live values.
 
-During a display trial, other layout changes are blocked. **Keep** saves the
-choice; **Revert** restores the previous configuration immediately. Failed
-rollback reloads are retried. If a watchdog is interrupted, the next backend
-invocation recovers its expired trial.
+Resolution, refresh, scale, rotation, arrangement and recovery are 20-second
+Keep/Revert trials; other layout changes are blocked while one is pending. The
+20-second window starts once the change has fully applied and verified, not when
+you click. **Keep** saves the choice and still finalizes if the recovery
+snapshot cannot be written (it warns instead of refusing). **Revert** restores
+the previous configuration immediately. Power toggles and Night Light changes
+apply immediately without a trial. Failed rollback reloads are retried a bounded
+number of times; if they still cannot be verified, the change reports an error
+instead of retrying forever, and selecting Revert again retries the restore. If
+a watchdog is interrupted, the next backend invocation recovers its expired
+trial.
 
 Confirmation state stays in sync across panels. Selecting the current value
 does not start a trial, and focusing another monitor remains available. A normal
@@ -161,7 +175,9 @@ o.bind("SUPER + CTRL + D", "Monitor Desk", "omarchy-shell shell toggle case.moni
 ### Toggle displays without the panel
 
 To toggle displays without opening the panel, add bindings to
-`~/.config/hypr/bindings.lua`. Numbers follow **config order**, not connector names:
+`~/.config/hypr/bindings.lua`. Numbers follow **config order**, not connector names.
+Nothing is bound by default: the panel lists `SUPER + SHIFT + CTRL + 1…N` only as
+a suggested convention, so add whichever bindings you want.
 
 ```lua
 o.bind("SUPER + SHIFT + CTRL + 1", "Toggle display 1",
@@ -201,7 +217,7 @@ monitor-switcher scale-trial MSI 1.875    # same setting with Keep/Revert
 monitor-switcher focus LG                # focus without changing monitor power
 monitor-switcher mode MSI 2560x1440@239.85 # try an exact advertised mode
 monitor-switcher refresh MSI 240         # begin trial; prints confirmation token
-monitor-switcher rotate Acer 90          # rotation trial: 0, 90, 180, 270, next, prev
+monitor-switcher rotate Acer 90          # rotation trial: 0, 90, 180, 270, next, prev or t0–t7
 monitor-switcher confirm <token>         # keep the trial mode
 monitor-switcher revert <token>          # restore previous settings
 monitor-switcher apply                   # apply the saved layout
@@ -209,9 +225,21 @@ monitor-switcher recover                 # try the last verified layout for this
 monitor-switcher migrate                 # add the boot guard to a pre-3.2.2 layout (the panel does this)
 ```
 
+Only the trial verbs wait for **Keep**/**Revert**. The rest apply immediately;
+layout changes among them restore the previous configuration if the result cannot
+be verified.
+
+| Commands | Confirmation |
+|---|---|
+| `refresh`, `mode`, `scale-trial`, `rotate`, `arrange`, `recover` | 20-second Keep/Revert trial; prints a token |
+| `toggle`, `enable`, `disable`, `move`, `swap`, `pack`, `scale`, `apply`, `focus`, `migrate` | Applies immediately (no token) |
+
 Refresh requests must match an advertised rate, e.g. `74.98` rather than `75`
 when the monitor advertises `74.98`. Only connected, active monitors can start
-a refresh trial.
+a refresh trial. The panel's scale control and `scale-trial` round the new scale
+against the configured mode, so they need a mode with a refresh rate (`WxH@Hz`);
+a rate-less mode is refused with a clear error. The direct `scale` verb only
+needs the mode's width and height.
 
 ### Rotate a display
 
@@ -225,13 +253,25 @@ A turned screen changes its desktop footprint, so the switcher treats it like a
 pivot stand: in a row the screen keeps its left edge and centres vertically, and
 displays to its right slide over to stay touching (columns work the same way,
 downward). In other layouts it pivots about its centre, or takes the nearest
-free touching edge. If no valid layout exists, rotation is refused before
-anything changes; use Arrange first. Half turns (0°↔180°) move nothing.
+free edge that keeps every screen connected. If no valid layout exists, rotation
+is refused before anything changes; use Arrange first. Half turns (0°↔180°) move
+nothing.
 
 ```bash
 monitor-switcher rotate Acer 90      # 0, 90, 180, 270; next/prev turn by 90°
 monitor-switcher rotate 3 t5         # raw Hyprland transform 0–7 (4–7 mirror)
 ```
+
+| Value | Result |
+|---|---|
+| `t0` | Landscape |
+| `t1` | 90° |
+| `t2` | 180° |
+| `t3` | 270° |
+| `t4` | Landscape, mirrored |
+| `t5` | 90°, mirrored |
+| `t6` | 180°, mirrored |
+| `t7` | 270°, mirrored |
 
 Degrees keep any mirroring configured in `transform`; the panel offers only
 the four unmirrored rotations. Touchscreen and tablet input mapping is not
@@ -247,20 +287,27 @@ config order. **Apply arrangement** starts a verified 20-second trial.
 The map shows **logical desktop space** (resolution divided by scaling), so its
 proportions can differ from the physical-size illustrations in the overview.
 Overlaps and disconnected islands are rejected to keep pointer travel usable.
+Changing a scale or resolution reflows the affected row or column so
+neighbouring edges stay touching; if no valid layout exists, the change is
+refused before anything is written.
 
 ```bash
 monitor-switcher plan                    # compute layout without applying it
 monitor-switcher move LG 2048x0          # pin an origin in logical pixels
 monitor-switcher move LG above MSI       # left-of, right-of, above or below
-monitor-switcher swap MSI LG             # swap pack-order entries; clear their pins
+monitor-switcher swap MSI LG             # swap config order; re-pack as a row (all pins cleared)
 monitor-switcher pack                    # clear all pins; pack left-to-right
 monitor-switcher arrange '[{"output":"DP-3","x":0,"y":0},{"output":"DP-2","x":2048,"y":0}]'
 ```
 
-Geometry comes from configured resolution, scale and rotation, not a temporary
-live fallback. `plan` does not apply a layout, but may update config metadata.
-Use this plugin or another monitor-layout manager, not both: tools writing
-rules for the same output can overwrite each other.
+A relative `move` (`left-of`, `right-of`, `above`, `below`) pins every screen's
+resolved position so the rest of the desk cannot drift; `move <id> XxY` keeps
+exactly that origin. `swap` exchanges config order and resets the arrangement to
+a packed row, clearing all pins. Geometry comes from configured resolution,
+scale and rotation, not a temporary live fallback. `plan` does not apply a
+layout, but may update config metadata (adopted monitors, normalized settings
+and geometry snapshots). Use this plugin or another monitor-layout manager, not
+both: tools writing rules for the same output can overwrite each other.
 
 ### Night Light and recovery
 
@@ -283,7 +330,9 @@ Power changes continue even if disabling a monitor destroys its panel.
 ## Configuration
 
 Edit `~/.config/monitor-switcher/config.json`, then run `monitor-switcher apply`.
-Array order determines packing and shortcut numbers:
+Array order is **config order**: it determines packing, numbered ids and shortcut
+numbers (`1` is the first entry). It does not track the monitors' current
+left-to-right screen position.
 
 ```json
 [
@@ -293,16 +342,32 @@ Array order determines packing and shortcut numbers:
 ]
 ```
 
-| Field | Default | Meaning |
-|---|---|---|
-| `output` | Required | Connector name from `hyprctl monitors all` |
-| `alias` | Monitor model | Display name and optional CLI identifier |
-| `scale` | Current scale | Per-monitor scale factor |
-| `mode` | `preferred` | Hyprland mode, such as `3840x2160@240` |
-| `transform` | `0` | Rotation/reflection; `1` is 90°, `2` is 180°, `3` is 270°; 4–7 add mirroring. Set with `rotate` or the panel |
-| `position` | Automatic packing | Optional pinned origin, such as `2048x0` |
-| `mode_w`, `mode_h` | Managed | Geometry snapshots for preferred mode; do not edit manually |
-| `identity` | Managed | EDID make/model/serial used for unambiguous connector changes |
+| Field | Meaning | If omitted | Adopted on first run |
+|---|---|---|---|
+| `output` | Connector name from `hyprctl monitors all` | Required | Every connected non-FALLBACK connector, left-to-right |
+| `alias` | Display name and optional CLI identifier | Output name | Monitor model from EDID |
+| `scale` | Per-monitor scale factor | `1` | Current running scale |
+| `mode` | Hyprland mode, such as `3840x2160@240` | `preferred` | `preferred` |
+| `transform` | Rotation/reflection; `1` is 90°, `2` is 180°, `3` is 270°; 4–7 add mirroring. Set with `rotate` or the panel | `0` | Current running transform |
+| `position` | Optional pinned origin, such as `2048x0` | Automatic packing | Current origin, so the first run preserves the desk |
+| `mode_w`, `mode_h` | Managed geometry snapshot of the preferred mode; do not edit manually | Filled from the live mode on the next run | Current mode geometry |
+| `identity` | Managed EDID make/model/serial used to match a monitor across connector changes; do not edit manually | Added from EDID on the next run while connected; without it only connector matching is possible | Captured from EDID |
+
+Newly connected monitors are appended with the same adoption defaults. The
+backend can add transient bookkeeping fields while rebinding a monitor (for
+example `previousOutput`); these are removed automatically and are not settings.
+
+Monitor identity is used to keep settings with the right physical monitor.
+Unique identities are matched across connectors, so swapping two cables rebinds
+each entry and its on/off state instead of failing. A different monitor plugged
+into a known connector is adopted in that entry rather than reported as an
+error. An entry whose monitor is absent while its connector is now used by
+another entry is parked as `PARKED-<old output>` (for example `PARKED-DP-1`):
+it shows as disconnected, keeps its identity, settings and off-state, and
+rebinds automatically when the monitor returns. Parked entries stay in config
+order, so one can occupy a number; it shows as disconnected, and layout
+commands that need the monitor refuse with an error. Monitors that report
+identical identities fall back to connector matching.
 
 Each connector must appear only once. The backend reports duplicate entries
 instead of generating competing rules. Temporary FALLBACK outputs are not
@@ -316,18 +381,42 @@ rather than competing explicit rules:
 hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1 })
 ```
 
-| State file | Purpose |
+| File | Purpose |
 |---|---|
-| `~/.config/monitor-switcher/night-light.json` | Per-monitor Night Light preferences |
-| `~/.local/state/monitor-switcher/working-layouts.json` | Last verified layout for up to eight monitor combinations |
 | `~/.config/monitor-switcher/config.json` | Monitor order and settings |
+| `~/.config/monitor-switcher/night-light.json` | Per-monitor Night Light preferences |
 | `~/.local/state/monitor-switcher/state.json` | Disabled outputs |
+| `~/.local/state/monitor-switcher/working-layouts.json` | Last verified layout for up to eight monitor combinations |
 | `~/.local/state/monitor-switcher/refresh-pending.json` | Temporary trial and rollback backup |
-| `~/.local/state/omarchy/toggles/hypr/monitor-switcher.lua` | Generated rules sourced on reload |
+| `~/.local/state/monitor-switcher/refresh-watchdog.json` | Startup record of the detached trial watchdog (temporary) |
+| `~/.local/state/monitor-switcher/lock` | Held while a backend command runs; serializes layout changes |
+| `~/.local/state/omarchy/toggles/hypr/monitor-switcher.lua` | Generated, guarded rules sourced on reload; its directory is created if missing |
+| `$TMPDIR/monitor-switcher-action.*` | Temporary log for a detached panel action; removed when it finishes |
 
-File access is guarded and bounded; writes are staged and atomically renamed.
-Layout commands are serialized. Refresh trials back up both config and generated
-rules, validate reload results, and verify the active mode before confirmation.
+Night Light also reads `config.json` to identify monitors by output and EDID,
+but keeps its preferences in `night-light.json`.
+
+File access is guarded and bounded: reads reject symlinks, special files and
+oversized input. Writes are staged as hidden `.<name>.XXXXXX` files in the
+target directory and atomically renamed. Layout commands are serialized.
+Refresh trials back up both config and generated rules, validate reload results,
+and verify the active mode before confirmation.
+
+### Boot guard
+
+The generated rules are applied only while at least one monitor your config
+leaves enabled is physically present, according to the kernel's DRM connector
+status (`/sys/class/drm/card<N>-<name>/status`, <N> = 0–15; available before
+Hyprland lists its outputs). If none of those connectors reports `connected`, no
+layout rules apply and every plugged-in display lights up, so an unplugged
+monitor cannot leave the session black. Unplugging the last enabled monitor
+brings the other displays back; plugging it in again restores the saved layout.
+
+The guard checks connector presence, not power. A monitor that is connected but
+switched off, on a different KVM input, or emulating EDID still counts as
+connected, so the configured layout (including other displays staying off) still
+applies. Connectors exposed on a DRM card above 15 fail open: the layout is not
+applied, but the session stays visible.
 
 ## Update
 
@@ -364,12 +453,21 @@ apply on the next invocation. Restart the shell if QML changes do not appear.
 Never modify packaged Omarchy files.
 
 ```bash
-node --test tests/*.test.js
+node --test --test-isolation=none tests/*.test.js
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_*.py'
-bash -n bin/monitor-switcher bin/monitor-action
+for f in bin/monitor-switcher bin/monitor-action; do bash -n "$f"; done
 QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software QT_QPA_PLATFORMTHEME= \
   /usr/lib/qt6/bin/qmltestrunner -input tests/ui -import tests/ui/imports
 ```
+
+`--test-isolation=none` exposes individual assertions on Node 26; the default
+subprocess isolation reported only file-level failures in this environment. The
+backend suite takes several minutes. If a run is killed by a timeout it can leave
+stub `_refresh-watchdog` and verification processes behind, using a temporary
+`monitor-switcher-test-*` HOME; stop those processes and remove those temporary
+directories. They use a fake `hyprctl` and never touch the live compositor. Run
+the syntax check as a loop: a single `bash -n` with two file arguments checks
+only the first file.
 
 Backend tests use temporary HOME directories and a fail-closed compositor stub,
 not live displays. They cover mode selection, fractional rates, pending trials,

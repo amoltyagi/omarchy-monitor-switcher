@@ -1,14 +1,86 @@
 # Changelog
 
-## Unreleased
+## 3.3.0 — Hardening release — 2026-10-23
 
+**Correctness and documentation pass from the 2026-10-23 code review.** No
+public plugin ID, command, path or setting changes.
+
+- **Monitor identities reconcile instead of failing.** Unique EDID identities
+  are matched across connectors, so swapping or renaming cables rebinds each
+  config entry (with its on/off state) instead of disabling the panel. A
+  different monitor on a known connector is adopted and re-keyed; identical
+  identities fall back to connector matching. An entry whose monitor is absent
+  while its connector is used by another entry is parked as
+  `PARKED-<old output>`: it shows as disconnected, keeps its identity, settings
+  and off-state, and rebinds when the monitor returns. Night Light follows the
+  rebind.
+- **Safer relayout bounce.** After a verified change only one output is bounced
+  at a time, the last usable display is never switched off, a failed re-enable
+  falls back to a checked reload, and the layout is verified again afterwards.
+  The recovery snapshot is saved only once that succeeds.
+- **Bounded rollback and a usable Keep window.** Pre-existing
+  `hyprctl configerrors` no longer block a trial. A rollback that cannot be
+  verified stops after a few attempts with a clear error (and retries on
+  request) instead of reloading forever, and the 20-second Keep window now
+  starts only after the apply completes — including reload, verification, wedge
+  recovery and the client-refresh bounce — so none of that time is taken from
+  the user.
+- **Keep cannot be blocked by the snapshot.** The trial is confirmed before the
+  working-layout snapshot is written; a failed snapshot warns instead of forcing
+  a revert, and a corrupt snapshot is repaired.
+- **State and writes hardened.** `state.json` is schema-checked and repaired to
+  the default shape; empty or invalid content is never committed; staged writes
+  are fsynced before the atomic rename; a malformed pending record is rejected;
+  the watchdog closes its lock descriptor on busy retries and survives malformed
+  input; confirmation refuses a transaction with no recorded expected layout;
+  and the boot-guard migration refuses layout files containing Lua block
+  comments instead of un-commenting the rules between them.
+- **Scale and mode changes are safer.** A config mode without `@rate` no longer
+  hits an awk division by zero: `scale-trial` and the panel's scale control
+  refuse with a clear error asking for a `WxH@Hz` mode, while the direct `scale`
+  verb still works from the mode's width and height. Unclean hand-edited scales
+  are normalized (never above 5), and a non-advertised explicit mode falls back
+  to `preferred` for that output instead of blocking every display.
+- **Pinned layouts reflow.** Scale and resolution changes reuse one footprint
+  reflow: the affected row or column keeps its edge, neighbours slide so edges
+  stay touching, and an impossible layout is refused before any write.
+  Rotation searches every candidate free edge that is both non-overlapping and
+  connected, fixing L-shaped desks.
+- **`move` and `swap` corrected.** Relative `move` pins every resolved screen so
+  the rest of the desk cannot drift. `swap` exchanges config order and resets
+  the arrangement to a packed row, clearing all pins (previously it could
+  overlap a pinned neighbour).
+- **Night Light robustness.** Reconcile no longer crashes when an output
+  disappears during another output's apply; a failed gamma control is retried
+  with backoff instead of staying off forever; the entry cap is raised and
+  turning a fresh output off no longer grows the preference file; short,
+  oversized and late protocol events are handled; and the temperature range is
+  standardized at 2500–5000 K.
+- **Panel fixes.** A recovery trial started while Arrange is open shows
+  Keep/Revert; confirmation starts on the safe Revert choice; only the open
+  panel polls, reads brightness once per snapshot and runs `migrate` from the
+  single IPC owner; brightness reads are time-limited; "Reopen the panel to
+  retry" restarts Night Light from any screen; rotation and Night Light popups
+  can close from their own chip; a specific Night Light failure is preserved;
+  IPC brightness input is validated; migrate refusals are surfaced; and the
+  footer calls `Super + Shift + Ctrl + 1…N` a suggested shortcut, with
+  lowercase `j`/`k`/`h`/`l` in the help.
+- **Docs.** README scopes the Keep/Revert claim to trial changes, documents the
+  boot guard's exact guarantee and limits, separates adopted config values from
+  omitted-field defaults, updates the CLI/rotate/plan/swap semantics, lists the
+  lock/watchdog/action temp files, and fixes the development test commands
+  (Node 26 `--test-isolation=none`, a backend-suite warning and a `bash -n`
+  loop). UPSTREAM records the current Omarchy/Qt/Hyprland versions; HANDOFF is
+  marked as a historical log with local paths removed; `.gitignore` ignores
+  `__pycache__/` and `*.pyc`.
 - Documented a global key to open the panel: `SUPER+CTRL+M` →
   `omarchy-shell shell toggle case.monitor-switcher` (README "Open the panel
   from anywhere"). Plugins cannot register Hyprland bindings, so this is a
   suggestion users add to their own `bindings.lua`.
 - More shortcuts now lists the suggested `Super + Ctrl + M` key.
-- Docs-only/hint change: hold for the next functional release rather than
-  requesting a marketplace verification on its own.
+- Released as **3.3.0** (hardening release). No visual redesign, new artwork or
+  layout change; plugin ID, commands, config/state paths and manifest identity
+  are unchanged.
 
 ## 3.2.3 — Boot guard reaches every install — 2026-10-11
 
@@ -36,6 +108,11 @@
   monitors is physically connected (read from the kernel's DRM connector
   status, which is available at boot before Hyprland lists its outputs).
   Otherwise nothing is switched off and every connected display lights up.
+- Presence, not power: a monitor that is connected but switched off, on
+  another KVM input, or emulating EDID still counts as connected, so the
+  guard cannot detect those cases and the saved layout still applies.
+  Connectors exposed on a DRM card above 15 fail open (the layout is not
+  applied, but the session stays visible).
 - Hotplug aware: unplugging your only active monitor mid-session brings the
   others back; plugging it in again restores your saved layout. The check is
   rebuilt on every reload, so hooks never stack.

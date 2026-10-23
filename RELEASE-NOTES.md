@@ -1,53 +1,83 @@
-# Monitor Desk 3.2 — Rotation
+# Monitor Desk 3.3 — Hardening release
 
 *Formerly Monitor Switcher. Same plugin ID, commands and settings.*
 
-Your displays. One place. Now in portrait, too.
+Monitor Desk 3.3 has **no new features**. It is a reliability pass over the
+whole plugin after a full code review: display changes are safer to apply and
+recover from, hardware identity survives cable and dock changes, and the panel
+and Night Light are more resilient. The look and controls are unchanged, so the
+existing screenshots still apply.
 
-Manage resolution, refresh rate, scale, rotation, power and desktop layout from one panel.
+## Safer display changes
 
-![Monitor Desk on an Omarchy desktop: MSI and LG in landscape, the Acer in portrait](preview.png)
+- **Rollback can't loop forever.** Pre-existing compositor configuration errors
+  no longer block a trial or its rollback. A rollback that cannot be verified
+  stops after a few attempts with a clear error instead of reloading forever;
+  `monitor-switcher revert <token>` resets and retries.
+- **The Keep window is really 20 seconds.** It starts once the change has been
+  fully applied and verified — including reload, verification, GPU-wedge
+  recovery and the client-refresh bounce — not while those are still running.
+- **Keep still works if the recovery snapshot fails.** The confirmed change is
+  saved first; a failed snapshot only warns. A corrupt snapshot is repaired.
+- **Safer client refresh.** After a verified change, monitors are bounced one at
+  a time, the last usable display is never switched off, a failed re-enable
+  falls back to a checked reload, and the layout is verified again before the
+  change counts as kept.
+- **Scale and resolution changes reflow the desk.** Neighbouring screens slide
+  to keep edges touching; if no valid layout exists the change is refused before
+  anything is written. `swap` clears all pins and re-packs a row.
 
-## Turn it portrait
+## Hardware identity and layout
 
-Every monitor now has a small rotation button on its chin. Click it (or press
-`O`), choose **Landscape**, **Portrait · turned right**, **Portrait · turned
-left** or **Upside down**, and watch the card turn.
+- Unique EDID identities are matched across connectors, so swapping or renaming
+  cables rebinds each config entry and its on/off state instead of disabling the
+  panel. A different monitor on a known connector is adopted and re-keyed rather
+  than reported as an error; identical identities fall back to connector
+  matching. Entries whose monitor is absent while another uses their connector
+  are parked as `PARKED-<old output>` — shown disconnected, settings and
+  off-state retained, and rebound when the monitor returns. Night Light follows
+  the rebind.
+- Rotation now tries every touching edge that keeps the desktop connected
+  instead of giving up on the nearest island. Relative `move` pins every
+  resolved screen so the rest of the desk cannot drift.
+- Unclean scales are rounded to a Hyprland-clean value, and a hand-written
+  explicit mode that the monitor no longer advertises is mapped to the nearest
+  advertised rate (or its preferred mode) with a warning instead of blocking
+  every other output.
 
-![Rotation menu opened from the Acer's chin, Portrait · turned right checked](preview-rotation.png)
+## Night Light
 
-- **Neighbours make room.** Rotation works like a pivot stand. In a row the
-  screen keeps its left edge, and displays to its right slide over so your
-  pointer still crosses cleanly. Columns do the same downward. Other layouts
-  use the nearest free edge.
-- **Nothing can strand you.** Every rotation is a verified 20-second
-  Keep/Revert trial. Do nothing and your previous layout comes back.
-  Impossible layouts are refused before anything changes.
-- **Portrait looks portrait.** Cards keep their true shape, controls stack to
-  stay readable, and Arrange shows the new footprint.
-- **Scriptable.** `monitor-switcher rotate Acer 90` (also `0`, `180`, `270`,
-  `next`, `prev`) for keybinds and scripts.
+- The range is consistently **2500–5000 K**.
+- An output disappearing during another output's apply no longer stops the
+  service.
+- A gamma control conflict (for example during a service handover) retries with
+  backoff instead of staying latched.
+- Malformed Wayland events, oversized requests and late control events are
+  handled without killing the service, and the preference/config caps are
+  aligned so long-lived docks cannot lock Night Light out.
 
-## Arrange around it
+## Panel
 
-![Arrangement with the portrait Acer beside MSI and LG](preview-detail.png)
+- A recovery trial started from Arrange now shows its Keep/Revert controls, and
+  confirmation keeps the safe Revert default.
+- Only the open panel polls and reads brightness; the countdown is idle when the
+  panel is closed.
+- "Reopen the panel to retry" restarts Night Light from any screen.
+- Rotation and Night Light popups close from their own chip. Brightness IPC
+  input is validated, brightness reads are time-limited, and a specific Night
+  Light failure is preserved.
+- Boot-guard migration refusals are surfaced and retried; the footer calls the
+  `Super + Shift + Ctrl + 1…N` convention a suggested shortcut, and the help
+  uses lowercase `j`/`k`/`h`/`l`.
 
-Night Light per monitor, power toggles, verified recovery and every existing
-setting and shortcut carry forward.
-[See the Night Light menu](assets/screenshots/night-light.png).
+## Upgrade notes
 
-**3.2.2 — critical fix: never boot to a black screen.** If the only monitor
-you had switched on was unplugged before a reboot, every other display used to
-stay off. Your saved layout now applies only while one of its monitors is
-connected; otherwise every plugged-in display lights up, and your layout
-returns as soon as that monitor is plugged back in. Update is strongly
-recommended.
-
-**3.2.3 — the fix applies itself.** After updating, the panel adds the boot
-guard to your saved layout the first time it loads. Nothing to run, your
-layout is unchanged, and the screen does not flicker.
-
-Update with:
+- Plugin ID `case.monitor-switcher`, commands, config/state paths, settings and
+  shortcuts are unchanged; manifest is **3.3.0**.
+- The 3.2.2/3.2.3 boot guard is unchanged and still protects against a selected
+  monitor being unplugged at boot.
+- No new screenshots or artwork: the panel is visually unchanged.
+- Update with:
 
 ```bash
 omarchy plugin update case.monitor-switcher

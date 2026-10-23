@@ -503,7 +503,7 @@ Item {
             x: rotateButton.width - width
             padding: Style.space(6)
             visible: card.rotationEditing
-            closePolicy: Controls.Popup.CloseOnEscape | Controls.Popup.CloseOnPressOutside
+            closePolicy: Controls.Popup.CloseOnEscape | Controls.Popup.CloseOnPressOutsideParent
             onClosed: if (card.rotationEditing) gallery.closeEditor()
             background: Rectangle {
               color: Color.background
@@ -618,7 +618,7 @@ Item {
           x: (nightToggle.width - width) / 2
           padding: Style.space(6)
           visible: card.nightEditing
-          closePolicy: Controls.Popup.CloseOnEscape | Controls.Popup.CloseOnPressOutside
+          closePolicy: Controls.Popup.CloseOnEscape | Controls.Popup.CloseOnPressOutsideParent
           onClosed: if (card.nightEditing) gallery.closeEditor()
           background: Rectangle {
             color: Color.background

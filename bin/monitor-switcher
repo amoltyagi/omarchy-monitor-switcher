@@ -14,21 +14,21 @@
 #
 # Usage:
 #   monitor-switcher state [--json]   Merged config + live state (+ overlap warnings)
-#   monitor-switcher plan [--json]    Computed layout boxes (no changes)
+#   monitor-switcher plan [--json]    Computed layout boxes (may update config metadata)
 #   monitor-switcher toggle <id>      Toggle monitor
 #   monitor-switcher enable <id>      Enable monitor
 #   monitor-switcher disable <id>     Disable monitor
 #   monitor-switcher move <id> <XxY>  Pin monitor to an explicit position
 #   monitor-switcher move <id> <left-of|right-of|above|below> <id2>
 #   monitor-switcher arrange <json>    Try [{output,x,y}, ...] positions for 20 seconds
-#   monitor-switcher swap <a> <b>     Exchange two monitors' places in the pack order
-#   monitor-switcher pack             Clear all pinned positions; re-pack left-to-right
+#   monitor-switcher swap <a> <b>     Swap pack order (clears all pins; re-packs a row)
+#   monitor-switcher pack             Clear all pinned positions; re-pack in config order
 #   monitor-switcher scale <id> <factor>  Set scale (rounded to a Hyprland-clean value)
 #   monitor-switcher scale-trial <id> <factor>  Try scaling for 20 seconds
 #   monitor-switcher focus <id>          Focus a usable monitor (never changes power)
 #   monitor-switcher mode <id> <WxH@Hz>  Try an advertised resolution for 20 seconds
 #   monitor-switcher refresh <id> <Hz>    Try an advertised rate for 20 seconds
-#   monitor-switcher rotate <id> <0|90|180|270|next|prev>  Try a rotation for 20 seconds
+#   monitor-switcher rotate <id> <0|90|180|270|next|prev|t0–t7>  Try a rotation for 20 seconds
 #   monitor-switcher confirm <token>     Keep the pending refresh change
 #   monitor-switcher revert <token>      Restore the previous config and layout
 #   monitor-switcher apply            Regenerate layout from config + reload
@@ -36,13 +36,16 @@
 #   monitor-switcher migrate          Add the boot guard to a pre-3.2.2 layout (run by the panel)
 #
 #   <id> = output name (DP-3), alias (MSI), or number — the monitor's place
-#   in the pack order, left-to-right (toggle 2). Numbers need no aliases and
-#   survive output renumbering, so they suit generic keybinds:
-#   SUPER+SHIFT+CTRL+1..N → toggle 1..N.
+#   in config order (toggle 2). Numbers need no aliases and survive output
+#   renumbering, so they suit generic keybinds:
+#   suggested SUPER+SHIFT+CTRL+1..N → toggle 1..N (add the bindings yourself).
 #
 # Files:
-#   ~/.config/monitor-switcher/config.json     settings (edit freely)
-#   ~/.local/state/monitor-switcher/state.json runtime state (which are off)
+#   ~/.config/monitor-switcher/config.json      settings (edit freely)
+#   ~/.config/monitor-switcher/night-light.json Night Light preferences (service-owned)
+#   ~/.local/state/monitor-switcher/state.json  runtime state (which are off)
+#   ~/.local/state/monitor-switcher/working-layouts.json verified recovery snapshots
+#   ~/.local/state/monitor-switcher/refresh-pending.json pending Keep/Revert trial (internal)
 #   ~/.local/state/omarchy/toggles/hypr/monitor-switcher.lua  (GENERATED)
 
 set -euo pipefail
@@ -58,6 +61,13 @@ READY_FILE="$STATE_DIR/refresh-watchdog.json"
 LOCK_FILE="$STATE_DIR/lock"
 WORKING_FILE="$STATE_DIR/working-layouts.json"
 PENDING=null
+# Compositor config errors that already existed before the pending change. A
+# rollback must not treat those as its own failure, or a single unrelated
+# config error would make every trial unrecoverable (A1).
+BASELINE_ERRORS='[]'
+# Automatic rollback attempts before the transaction is declared stalled and
+# the preamble/watchdog stop reloading the compositor (manual `revert` retries).
+MAX_ROLLBACK_ATTEMPTS=3
 umask 077
 
 die() { echo "monitor-switcher: $*" >&2; exit 1; }
@@ -145,8 +155,8 @@ validate_config() {
   [[ -z $duplicates ]] || die "duplicate monitor outputs: $duplicates; merge their config entries before applying"
 }
 
-write_file() { # <file> — stdin: content. Atomic, symlink-refusing write.
-  local f=$1 dir tmp
+write_file() { # <file> [allow-empty] — stdin: content. Atomic, symlink-refusing write.
+  local f=$1 allow_empty=${2:-false} dir tmp
   guard_path "$f" || die "refusing unsafe path: $f"
   dir=$(dirname -- "$f")
   mkdir -p -- "$dir"
@@ -157,7 +167,17 @@ write_file() { # <file> — stdin: content. Atomic, symlink-refusing write.
     rm -f -- "$tmp"
     die "could not stage write to $f"
   fi
+  # A failed producer upstream must never commit a zero-length file (A7/D6):
+  # an empty state/config would be silently re-seeded and lose settings.
+  if [[ ! -s $tmp && $allow_empty != true ]]; then
+    rm -f -- "$tmp"
+    die "refusing to write empty content to $f"
+  fi
+  # fsync the staged file before the rename and the directory after it, so a
+  # hard reset cannot leave a zero-length file under the final name (A17).
+  sync -- "$tmp" 2> /dev/null || true
   mv -f -- "$tmp" "$f"
+  sync -- "$dir" 2> /dev/null || true
 }
 
 remove_file() {
@@ -174,27 +194,49 @@ lock_backend() { # [wait-seconds] — a bounded wait: a wedged lock holder (hung
   exec {LOCK_FD}<>"$LOCK_FILE"
   [[ -f /proc/$$/fd/$LOCK_FD ]] || die "unsafe lock file"
   if ! flock -w "${1:-25}" -x "$LOCK_FD"; then
+    # Close the descriptor first: the watchdog retries a busy lock every second,
+    # and every failed retry used to leak an open FD (A14).
+    exec {LOCK_FD}>&-
     echo "monitor-switcher: another monitor-switcher operation is still running; retry in a moment" >&2
     return 1
   fi
   guard_path "$LOCK_FILE" && [[ $LOCK_FILE -ef /proc/$$/fd/$LOCK_FD ]] || die "lock path changed while waiting"
 }
 
-read_pending() {
+read_pending() { # Returns nonzero (instead of exiting) so the watchdog can retry (A14).
   PENDING=null
-  guard_path "$PENDING_FILE" || die "refusing unsafe pending transaction path"
+  BASELINE_ERRORS='[]'
+  guard_path "$PENDING_FILE" \
+    || { echo "monitor-switcher: refusing unsafe pending transaction path" >&2; return 1; }
   [[ -e $PENDING_FILE ]] || return 0
-  PENDING=$(read_json "$PENDING_FILE") || die "cannot read pending refresh transaction"
+  PENDING=$(read_json "$PENDING_FILE") \
+    || { echo "monitor-switcher: cannot read pending refresh transaction" >&2; return 1; }
   jq -e '
     type == "object" and (.token | type == "string" and test("^[a-f0-9]{32}$"))
     and (.output | type == "string") and (.mode | type == "string")
     and (.expiresAt | type == "number" and . > 0 and . == floor)
     and (.reverting == null or (.reverting | type == "boolean"))
+    and (.stalled == null or (.stalled | type == "boolean"))
+    and (.rollbackAttempts == null or
+      (.rollbackAttempts | type == "number" and . >= 0 and . == floor))
+    and (.baselineErrors == null or
+      (.baselineErrors | type == "array" and all(.[]; type == "string")))
+    and (.appliedExpected == null or (.appliedExpected | type == "array"))
     and (.config | type == "string")
     and (.generated == null or (.generated | type == "string"))
     and (.state == null or (.state | type == "string"))
     and (.expected == null or (.expected | type == "array"))
-  ' <<<"$PENDING" > /dev/null || die "invalid pending refresh transaction; refusing changes"
+  ' <<<"$PENDING" > /dev/null \
+    || { echo "monitor-switcher: invalid pending refresh transaction; refusing changes" >&2; return 1; }
+  BASELINE_ERRORS=$(jq -c '.baselineErrors // []' <<<"$PENDING") || BASELINE_ERRORS='[]'
+}
+
+pending_stalled() {
+  [[ $PENDING != null ]] && jq -e '.stalled == true' <<<"$PENDING" > /dev/null 2>&1
+}
+
+save_pending() {
+  printf '%s\n' "$PENDING" | write_file "$PENDING_FILE"
 }
 
 require_token() {
@@ -208,32 +250,82 @@ rollback_required() {
     '.reverting == true or .expiresAt <= $now' <<<"$PENDING" > /dev/null
 }
 
-restore_refresh() { # Caller holds the lock. Keep the backup until reload succeeds.
+record_rollback_failure() { # <token> <reason> — cap the automatic restore loop (A1)
+  local token=$1 reason=$2 attempts updated
+  attempts=$(jq -r '.rollbackAttempts // 0' <<<"$PENDING" 2> /dev/null) || attempts=0
+  [[ $attempts =~ ^[0-9]+$ ]] || attempts=0
+  attempts=$((attempts + 1))
+  if (( attempts >= MAX_ROLLBACK_ATTEMPTS )); then
+    updated=$(jq --argjson n "$attempts" '.rollbackAttempts = $n | .stalled = true' <<<"$PENDING" 2> /dev/null) || updated=""
+  else
+    updated=$(jq --argjson n "$attempts" '.rollbackAttempts = $n' <<<"$PENDING" 2> /dev/null) || updated=""
+  fi
+  if [[ -n $updated ]]; then
+    PENDING=$updated
+    save_pending 2> /dev/null || true
+  fi
+  if (( attempts >= MAX_ROLLBACK_ATTEMPTS )); then
+    echo "monitor-switcher: automatic rollback is stalled after $attempts attempts ($reason); no further automatic reloads will be attempted. Fix the cause, then run: monitor-switcher revert $token" >&2
+  else
+    echo "monitor-switcher: rollback attempt $attempts/$MAX_ROLLBACK_ATTEMPTS failed ($reason); will retry" >&2
+  fi
+  return 1
+}
+
+restore_refresh() { # <token> [auto|manual] — Caller holds the lock. Keep the backup until reload succeeds.
+  local mode=${2:-manual} failed=0 attempt_reason
   require_token "$1"
-  local failed=0
+  # Once the automatic-attempt cap is reached, only a user action retries.
+  # This is what stops state polls and the watchdog reloading forever (A1).
+  if [[ $mode == auto ]] && pending_stalled; then
+    echo "monitor-switcher: rollback is stalled: the previous files are restored, but the display layout could not be verified and no further automatic reloads will be attempted. Fix the cause, then run: monitor-switcher revert $1" >&2
+    return 1
+  fi
   # Persist this first: neither a failed reload nor a restart may make Keep safe again.
-  PENDING=$(jq '.reverting = true' <<<"$PENDING") || return 1
-  printf '%s\n' "$PENDING" | write_file "$PENDING_FILE" || return 1
+  if [[ $mode == manual ]]; then
+    PENDING=$(jq '.reverting = true | .rollbackAttempts = 0 | .stalled = false' <<<"$PENDING") || return 1
+  else
+    PENDING=$(jq '.reverting = true' <<<"$PENDING") || return 1
+  fi
+  save_pending || return 1
   (jq -j .config <<<"$PENDING" | write_file "$CONFIG_FILE") || failed=1
   if [[ $(jq -r '.generated == null' <<<"$PENDING") == true ]]; then
     (remove_file "$GENERATED_FILE") || failed=1
+  elif [[ $(jq -r '.generated | length' <<<"$PENDING") == 0 ]]; then
+    # An empty backup is a genuinely empty previous file, not a failed producer.
+    (printf '' | write_file "$GENERATED_FILE" true) || failed=1
   else
     (jq -j .generated <<<"$PENDING" | write_file "$GENERATED_FILE") || failed=1
   fi
   if jq -e 'has("state")' <<<"$PENDING" > /dev/null; then
     (jq -j .state <<<"$PENDING" | write_file "$STATE_FILE") || failed=1
   fi
-  [[ $failed == 0 ]] || { echo "monitor-switcher: rollback could not restore both files; backup retained in $PENDING_FILE" >&2; return 1; }
-  checked_reload || { echo "monitor-switcher: previous files restored, but rollback reload failed; rollback remains pending for retry" >&2; return 1; }
   local expected
-  expected=$(jq -c '.expected // []' <<<"$PENDING")
-  if [[ $expected != '[]' ]] && ! verify_restored "$expected"; then
-    echo "monitor-switcher: previous settings have not reached the displays; rollback remains pending for retry" >&2
-    return 1
+  if [[ $failed == 0 ]]; then
+    checked_reload || { failed=1; attempt_reason="reload failed"; }
+  else
+    attempt_reason="could not restore both backup files"
+    echo "monitor-switcher: rollback could not restore both files; backup retained in $PENDING_FILE" >&2
   fi
-  remove_file "$PENDING_FILE" || return 1
-  PENDING=null
-  echo "refresh reverted; previous config and generated layout restored"
+  if [[ $failed == 0 ]]; then
+    expected=$(jq -c '.expected // []' <<<"$PENDING")
+    if [[ $expected != '[]' ]] && ! verify_restored "$expected"; then
+      failed=1
+      attempt_reason="verification failed"
+    fi
+  fi
+  if [[ $failed == 0 ]]; then
+    remove_file "$PENDING_FILE" || return 1
+    PENDING=null
+    echo "refresh reverted; previous config and generated layout restored"
+    return 0
+  fi
+  if [[ $attempt_reason == "reload failed" ]]; then
+    echo "monitor-switcher: previous files restored, but rollback reload failed; rollback remains pending for retry" >&2
+  elif [[ $attempt_reason == "verification failed" ]]; then
+    echo "monitor-switcher: previous settings have not reached the displays; rollback remains pending for retry" >&2
+  fi
+  record_rollback_failure "$1" "$attempt_reason"
 }
 
 bounded_hyprctl() (
@@ -248,20 +340,36 @@ bounded_hyprctl() (
   ' _ "$@"
 )
 
+capture_configerrors_baseline() { # Snapshot pre-change compositor errors (A1), best effort.
+  local errors
+  BASELINE_ERRORS='[]'
+  errors=$(bounded_hyprctl configerrors -j) || return 0
+  if jq -e 'type == "array" and all(.[]; type == "string")' <<<"$errors" > /dev/null 2>&1; then
+    BASELINE_ERRORS=$(jq -c . <<<"$errors") || BASELINE_ERRORS='[]'
+  fi
+}
+
 checked_reload() {
-  local reply errors
+  local reply errors baseline
   reply=$(bounded_hyprctl reload) \
     || { echo "monitor-switcher: reload failed or timed out: $reply" >&2; return 1; }
   [[ $reply == ok ]] || { echo "monitor-switcher: reload rejected: $reply" >&2; return 1; }
   errors=$(bounded_hyprctl configerrors -j) \
     || { echo "monitor-switcher: could not check configerrors: $errors" >&2; return 1; }
+  baseline=${BASELINE_ERRORS:-[]}
   # Some Hyprland builds report a clean configuration as [""] rather than [].
-  jq -e 'type == "array" and all(.[]; type == "string" and test("^\\s*$"))' <<<"$errors" > /dev/null 2>&1 \
+  # Errors that already existed before this change are not ours: a stale
+  # unrelated config error must not block a trial or its rollback (A1).
+  jq -e --argjson base "$baseline" '
+    type == "array" and all(.[];
+      . as $e | type == "string"
+        and (($e | test("^\\s*$")) or (($base | index($e)) != null)))
+  ' <<<"$errors" > /dev/null 2>&1 \
     || { echo "monitor-switcher: compositor configerrors: $errors" >&2; return 1; }
 }
 
 refresh_watchdog() {
-  local token=$1
+  local token=$1 current
   [[ $token =~ ^[a-f0-9]{32}$ ]] || die "invalid refresh token"
   # Startup acknowledgement must not take the lock still held by the launcher.
   read_pending
@@ -271,9 +379,29 @@ refresh_watchdog() {
     sleep 1
     # A busy lock must not kill the watchdog: it is the rollback safety net.
     lock_backend 5 || continue
-    read_pending
-    [[ $PENDING != null && $(jq -r .token <<<"$PENDING") == "$token" ]] || return 0
-    if rollback_required && restore_refresh "$token"; then return 0; fi
+    # A malformed pending file must not silently remove the safety net (A14):
+    # keep polling until it is readable again or the transaction is gone.
+    if ! read_pending 2> /dev/null; then
+      echo "monitor-switcher: refresh watchdog could not read the pending transaction; retrying" >&2
+      flock -u "$LOCK_FD" 2> /dev/null || true
+      exec {LOCK_FD}>&-
+      continue
+    fi
+    current=$(jq -r '.token // empty' <<<"$PENDING" 2> /dev/null) || current=""
+    if [[ $PENDING == null || $current != "$token" ]]; then
+      flock -u "$LOCK_FD" 2> /dev/null || true
+      exec {LOCK_FD}>&-
+      return 0
+    fi
+    if rollback_required; then
+      if restore_refresh "$token" auto; then return 0; fi
+      if pending_stalled; then
+        # Automatic attempts are exhausted: stop reloading; manual revert retries.
+        flock -u "$LOCK_FD" 2> /dev/null || true
+        exec {LOCK_FD}>&-
+        return 0
+      fi
+    fi
     flock -u "$LOCK_FD"
     exec {LOCK_FD}>&-
   done
@@ -342,13 +470,20 @@ live() {
 
 read_state() {
   local content
-  if content=$(read_json "$STATE_FILE"); then
-    printf '%s\n' "$content"
+  if content=$(read_json "$STATE_FILE") \
+     && jq -e 'type == "object"
+       and (.disabled == null
+         or (.disabled | type == "array" and all(.[]; type == "string")))' \
+       <<<"$content" > /dev/null 2>&1; then
+    # Normalise a missing `disabled` so callers can always treat it as a list.
+    jq -c 'if .disabled == null then . + {disabled: []} else . end' <<<"$content" \
+      || printf '{"disabled":[]}\n'
   else
     # Missing is normal (first run); present-but-unreadable (planted link,
-    # fifo, garbage) gets a warning — and the safe default.
+    # fifo, garbage) or valid-JSON-wrong-shape gets a warning — and the safe
+    # default. A malformed state must never make every command fail.
     if [[ -e $STATE_FILE || -L $STATE_FILE ]]; then
-      echo "monitor-switcher: ignoring suspect $STATE_FILE; using default state" >&2
+      echo "monitor-switcher: ignoring invalid $STATE_FILE; using default state" >&2
     fi
     printf '{"disabled":[]}\n'
   fi
@@ -386,10 +521,12 @@ seed_config() {
 }
 
 # Resolve an id to an output name. Ids: an output name, a case-insensitive
-# alias, or a bare number — the 1-based place in config order (left-to-right
-# pack order), so `toggle 2` needs no alias and survives output renumbering.
+# alias, or a bare number — the 1-based place in config order, so `toggle 2`
+# needs no alias and survives output renumbering. An empty id is invalid
+# rather than the first alias-less entry (B11).
 resolve() { # <id>
   local cfg
+  [[ -n $1 ]] || die "monitor id must not be empty (output name, alias or config number)"
   cfg=$(read_config)
   if [[ $1 =~ ^[0-9]+$ ]]; then
     jq -r --arg n "$1" '($n | tonumber) as $n | select($n >= 1 and $n <= length) | .[$n - 1].output // empty' <<<"$cfg"
@@ -404,32 +541,72 @@ resolve() { # <id>
   jq -r '.[0] // empty' <<<"$matches"
 }
 
-# Config plus any connected-but-unlisted monitors appended (rightmost).
+# Reconcile config entries with the connected hardware (A2/B1/D1).
+# 1. Monitor identities that are unique on BOTH sides are matched first, as a
+#    permutation: swapped cables / renamed connectors rebind each entry to the
+#    output that now holds its identity (settings and off-state move with it).
+# 2. Every remaining entry keeps its connector. A replacement monitor on a
+#    known connector re-keys the entry (settings kept, identity updated), so a
+#    new monitor never makes the panel unusable. An unmatched entry whose
+#    connector now carries another entry's monitor is parked under a unique
+#    synthetic output: it keeps its identity/settings/off-state and rebinds by
+#    identity when its monitor returns.
+# 3. Unlisted monitors (except FALLBACK) are appended.
+# Duplicate identities are ambiguous, so they fall back to connector matching.
+# Output names are always unique in the result.
 adopt_new() { # <live-json> — stdin: current config
   jq --argjson lv "$1" '
     def identity: if ((.serial // "") != "" and (.serial // "") != "0")
       then {make: (.make // ""), model: (.model // ""), serial} else null end;
-    . as $cfg
-    | map(. as $c | ([$lv[] | select(.name == $c.output)][0] // null) as $m
-        | if $m != null then
-            ($m | identity) as $id
-            | if .identity != null and $id != null and .identity != $id then
-                error("hardware identity changed on " + .output + "; reconcile the monitor config")
-              elif $id != null then .identity = $id else . end
-          elif .identity != null then
-            ([$lv[] | select(identity == $c.identity)]) as $matches
-            | if ($matches | length) == 1
-                and ([$cfg[] | select(.identity == $c.identity)] | length) == 1
-                and ([$cfg[].output] | index($matches[0].name)) == null
-              then .previousOutput = .output | .output = $matches[0].name else . end
-          else . end) as $known
-    | $known + [
-        $lv[]
+    def ikey: [.make, .model, .serial] | tojson;
+    [$lv[] | select(.name != "FALLBACK")] as $live
+    | [$live[] | . as $m | (. | identity) as $id
+        | {name: $m.name, id: $id, key: (if $id == null then null else ($id | ikey) end)}] as $liveId
+    | . as $cfg
+    | ([ $cfg[] | select(.identity != null) | .identity | ikey ] | group_by(.)
+        | map(select(length == 1) | .[0])) as $uniqueCfg
+    | ([ $liveId[] | select(.key != null) | .key ] | group_by(.)
+        | map(select(length == 1) | .[0])) as $uniqueLive
+    | [ $cfg | to_entries[] as $e
+        | select($e.value.identity != null)
+        | ($e.value.identity | ikey) as $key
+        | select(($uniqueCfg | index($key)) != null and ($uniqueLive | index($key)) != null)
+        | ([ $liveId[] | select(.key == $key) ][0]) as $hit
+        | {index: $e.key, output: $hit.name, id: $hit.id} ] as $perm
+    | ($perm | map(.output)) as $claimed
+    # Reserved names: permutation targets, every existing connector and every
+    # live monitor. A synthetic parked name must not collide with any of them.
+    | (($perm | map(.output)) + [ $cfg[].output ] + [ $live[].name ]) as $taken
+    | (reduce ($cfg | to_entries[]) as $e ({taken: $taken, out: []};
+        ([$perm[] | select(.index == $e.key)][0]) as $p
+        | if $p != null then
+            .out += [ $e.value + {output: $p.output, identity: $p.id}
+              + (if $e.value.output != $p.output then {previousOutput: $e.value.output} else {} end) ]
+          else
+            ([$live[] | select(.name == $e.value.output)][0] // null) as $m
+            | if ($m != null) and (($claimed | index($e.value.output)) != null) then
+                . as $acc
+                | ([range(0; 1000)
+                    | (if . == 0 then ("PARKED-" + $e.value.output)
+                       else ("PARKED-" + $e.value.output + "-" + ((. + 1) | tostring)) end) as $candidate
+                    | select(($acc.taken | index($candidate)) == null)
+                    | $candidate][0]) as $name
+                | (if $name == null then ("PARKED-" + ($e.key | tostring) + "-" + $e.value.output) else $name end) as $final
+                | .taken += [$final]
+                | .out += [ $e.value + {output: $final, previousOutput: $e.value.output} ]
+              elif $m == null then
+                .out += [ $e.value ]
+              else
+                ($m | identity) as $id
+                | .out += [ (if $id != null then $e.value + {identity: $id} else $e.value end) ]
+              end
+          end)) as $known
+    | $known.out + [
+        $live[]
         | .name as $n
-        | select($n != "FALLBACK")
-        | select([$known[].output] | index($n) == null)
+        | select([$known.out[].output] | index($n) == null)
         | . as $m | identity as $id
-        | { output: .name, alias: (if (.model // "") != "" then .model else .name end), scale: (.scale // 1),
+        | { output: $n, alias: (if (.model // "") != "" then .model else $n end), scale: (.scale // 1),
             mode: "preferred", transform: (.transform // 0),
             mode_w: .width, mode_h: .height }
           + (if $id != null then {identity: $id} else {} end)
@@ -438,23 +615,36 @@ adopt_new() { # <live-json> — stdin: current config
 }
 
 persist_config() { # Rebind saved off-state when hardware moves to a new connector.
-  local cfg=$1 lv=${2:-[]} st old
+  # Explicit status checks everywhere: this runs inside command substitutions
+  # and `if ! ( apply )` blocks where bash suspends errexit, and a failed
+  # read/jq must never commit an empty state file (A7/D6).
+  local cfg=$1 lv=${2:-[]} st old current
   validate_config "$cfg"
-  old=$(read_config)
+  old=$(read_config) || return 1
   st=$(read_state | jq --argjson cfg "$old" --argjson lv "$lv" '
     .disabled = ((.disabled // []) + [$lv[] | select(.disabled == true and .name != "FALLBACK")
-      | .name as $n | select(([$cfg[].output] | index($n)) == null) | $n] | unique)')
+      | .name as $n | select(([$cfg[].output] | index($n)) == null) | $n] | unique)') || return 1
+  [[ -n $st ]] || return 1
   if jq -e 'any(.[]; .previousOutput != null)' <<<"$cfg" > /dev/null; then
     st=$(jq --argjson cfg "$cfg" '
-      .disabled |= (map(. as $old | ([$cfg[] | select(.previousOutput == $old)][0].output // $old)) | unique)' <<<"$st")
+      .disabled |= (map(. as $old | ([$cfg[] | select(.previousOutput == $old)][0].output // $old)) | unique)' <<<"$st") \
+      || return 1
+    [[ -n $st ]] || return 1
   fi
+  jq -e 'type == "object"
+    and (.disabled | type == "array" and all(.[]; type == "string"))' <<<"$st" > /dev/null 2>&1 || return 1
   # Quote the right-hand side: in [[ =/!= ]] the RHS is a glob PATTERN, and JSON
   # brackets would be parsed as character classes — silently always "differing".
-  if [[ $(jq -c . <<<"$st") != "$(read_state | jq -c .)" ]]; then printf '%s\n' "$st" | write_file "$STATE_FILE"; fi
-  cfg=$(jq 'map(del(.previousOutput))' <<<"$cfg")
+  current=$(read_state) || return 1
+  if [[ $(jq -c . <<<"$st") != "$(jq -c . <<<"$current")" ]]; then
+    printf '%s\n' "$st" | write_file "$STATE_FILE" || return 1
+  fi
+  cfg=$(jq 'map(del(.previousOutput))' <<<"$cfg") || return 1
+  [[ -n $cfg ]] || return 1
+  current=$(read_config) || return 1
   # Polling should not rewrite unchanged files (nor trigger file watchers).
-  if [[ ! -f $CONFIG_FILE ]] || [[ $(jq -c . <<<"$cfg") != "$(read_config | jq -c .)" ]]; then
-    printf '%s\n' "$cfg" | write_file "$CONFIG_FILE"
+  if [[ ! -f $CONFIG_FILE ]] || [[ $(jq -c . <<<"$cfg") != "$(jq -c . <<<"$current")" ]]; then
+    printf '%s\n' "$cfg" | write_file "$CONFIG_FILE" || return 1
   fi
 }
 
@@ -476,6 +666,90 @@ backfill_geometry() { # <cfg-json> <live-json>
       | if (.mode // "preferred") != "preferred" then del(.mode_w, .mode_h) else . end
     )
   ' <<<"$1"
+}
+
+# Normalise a hand-edited config before any layout work (B6): scales are
+# rounded to a Hyprland-clean value, an explicit mode is mapped to a mode the
+# connected monitor actually advertises (same resolution, nearest rate), and a
+# mode that is not advertised at all falls back to "preferred" instead of
+# blocking every output. Geometry snapshots that no longer match the monitor
+# are refreshed by the following backfill_geometry call.
+normalize_config() { # <cfg-json> <live-json> — stdout: normalised config
+  local cfg=$1 lv=$2 out='[]' entry output monitor mode orig_mode scale newmode clean
+  local ew eh erate geom_w geom_h
+  while IFS= read -r entry; do
+    [[ -n $entry ]] || continue
+    output=$(jq -r '.output' <<<"$entry")
+    monitor=$(jq -c --arg o "$output" '[.[] | select(.name == $o)][0] // null' <<<"$lv")
+    mode=$(jq -r '.mode // "preferred"' <<<"$entry")
+    scale=$(jq -r '.scale // 1' <<<"$entry")
+    orig_mode=$mode
+    if [[ $mode =~ ^([0-9]+)x([0-9]+)(@([0-9]+([.][0-9]+)?))?$ ]]; then
+      ew=${BASH_REMATCH[1]} eh=${BASH_REMATCH[2]} erate=${BASH_REMATCH[4]:-}
+      if [[ $monitor != null ]] && [[ $(jq -r '(.availableModes // []) | length' <<<"$monitor") -gt 0 ]]; then
+        newmode=$(jq -r --argjson w "$ew" --argjson h "$eh" --arg r "$erate" '
+          [ .availableModes[]? | strings
+            | capture("^(?<mode>(?<w>[0-9]+)x(?<h>[0-9]+)@(?<rate>[0-9]+(?:\\.[0-9]+)?))(?:Hz)?$")
+            | {mode, width: (.w | tonumber), height: (.h | tonumber), rate: (.rate | tonumber)}
+            | select(.width == $w and .height == $h) ] as $modes
+          | ($modes | length) as $n
+          | if $n == 0 then "preferred"
+            else
+              (.refreshRate // $modes[0].rate) as $fallback
+              | (if $r == "" then $fallback else ($r | tonumber) end) as $want
+              | if ($modes | map(.rate) | index($want)) != null then "keep"
+                else "mode:" + ($modes | min_by((.rate - $want) | fabs) | .mode)
+                end
+            end' <<<"$monitor") || newmode=keep
+        if [[ $newmode == preferred ]]; then
+          echo "monitor-switcher: $output does not advertise ${ew}x${eh}; using its preferred mode" >&2
+          entry=$(jq -c '.mode = "preferred" | del(.mode_w, .mode_h)' <<<"$entry")
+          mode=preferred
+        elif [[ $newmode == mode:* ]]; then
+          mode=${newmode#mode:}
+          echo "monitor-switcher: $output does not advertise mode $orig_mode; using advertised mode $mode" >&2
+          entry=$(jq -c --arg m "$mode" '.mode = $m | del(.mode_w, .mode_h)' <<<"$entry")
+        fi
+      fi
+    elif [[ $monitor != null ]] && [[ $(jq -r '(.availableModes // []) | length' <<<"$monitor") -gt 0 ]]; then
+      # Stale "preferred" geometry snapshot the monitor no longer advertises:
+      # drop it and let backfill_geometry read the current mode (B6).
+      local mw mh
+      mw=$(jq -r '.mode_w // 0' <<<"$entry")
+      mh=$(jq -r '.mode_h // 0' <<<"$entry")
+      if [[ $mw =~ ^[0-9]+$ && $mh =~ ^[0-9]+$ && $mw -gt 0 && $mh -gt 0 ]] \
+        && [[ $(jq -r --argjson w "$mw" --argjson h "$mh" '
+              [ .availableModes[]? | strings
+                | capture("^(?<w>[0-9]+)x(?<h>[0-9]+)@[0-9.]+(?:Hz)?$")
+                | select((.w | tonumber) == $w and (.h | tonumber) == $h) ] | length' <<<"$monitor") -eq 0 ]]; then
+        echo "monitor-switcher: $output no longer advertises ${mw}x${mh}; using its current mode" >&2
+        entry=$(jq -c 'del(.mode_w, .mode_h)' <<<"$entry")
+      fi
+    fi
+    # Clean the scale against the configured (normalised) geometry.
+    geom_w=0
+    geom_h=0
+    if [[ $mode =~ ^([0-9]+)x([0-9]+) ]]; then
+      geom_w=${BASH_REMATCH[1]}
+      geom_h=${BASH_REMATCH[2]}
+    else
+      geom_w=$(jq -r '.mode_w // 0' <<<"$entry")
+      geom_h=$(jq -r '.mode_h // 0' <<<"$entry")
+      if [[ ! $geom_w =~ ^[0-9]+$ || ! $geom_h =~ ^[0-9]+$ || $geom_w -eq 0 || $geom_h -eq 0 ]] && [[ $monitor != null ]]; then
+        geom_w=$(jq -r '.width // 0' <<<"$monitor")
+        geom_h=$(jq -r '.height // 0' <<<"$monitor")
+      fi
+    fi
+    if [[ $geom_w =~ ^[0-9]+$ && $geom_h =~ ^[0-9]+$ && $geom_w -gt 0 && $geom_h -gt 0 ]]; then
+      clean=$(clean_scale "$scale" "$geom_w" "$geom_h") || clean=""
+      if [[ -n $clean ]] && awk -v a="$clean" -v b="$scale" 'BEGIN { d = a - b; if (d < 0) d = -d; exit !(d > 1e-9) }'; then
+        echo "monitor-switcher: $output scale $scale is not a clean Hyprland value; using $clean" >&2
+        entry=$(jq -c --argjson s "$clean" '.scale = $s' <<<"$entry")
+      fi
+    fi
+    out=$(jq -c --argjson e "$entry" '. + [$e]' <<<"$out") || return 1
+  done < <(jq -c '.[]' <<<"$cfg")
+  printf '%s\n' "$out"
 }
 
 # The one place layout geometry is computed. Positions come from the config's
@@ -551,12 +825,24 @@ boxes_connected() { # <boxes-json>
 
 # Nearest touching, non-overlapping placement for one box while every other
 # box stays fixed. stdout: the moved box, or null when <force> is false and
-# the box already fits. Fails when no edge is free.
-nearest_free_edge() { # <boxes-json> <output> <force:true|false>
-  jq --arg o "$2" --argjson force "$3" '
+# the box already fits. With the optional 4th argument the candidate must also
+# keep the whole set connected, so a "nearest" edge that is an isolated island
+# is skipped in favour of a further valid one (B3). Fails when no edge is free.
+nearest_free_edge() { # <boxes-json> <output> <force:true|false> [connected:true|false]
+  jq --arg o "$2" --argjson force "$3" --argjson connected "${4:-false}" '
     def overlaps($a; $b):
       $a.x < $b.x + $b.w and $b.x < $a.x + $a.w and
       $a.y < $b.y + $b.h and $b.y < $a.y + $a.h;
+    def touches($a; $b):
+      ((($a.x + $a.w == $b.x) or ($b.x + $b.w == $a.x)) and
+        ([$a.y + $a.h, $b.y + $b.h] | min) > ([$a.y, $b.y] | max)) or
+      ((($a.y + $a.h == $b.y) or ($b.y + $b.h == $a.y)) and
+        ([$a.x + $a.w, $b.x + $b.w] | min) > ([$a.x, $b.x] | max));
+    def connected_set($boxes):
+      if ($boxes | length) < 2 then true else
+        ($boxes as $b | reduce range(0; $b | length) as $i ([$b[0]];
+          . as $seen | $seen + [$b[] as $x | select(any($seen[]; touches(.; $x))) | $x] | unique_by(.output))
+          | length == ($b | length)) end;
     ([.[] | select(.output == $o)][0]) as $m
     | [.[] | select(.output != $o)] as $others
     | if $m == null or (($force | not) and (any($others[]; overlaps(.; $m)) | not)) then null
@@ -569,6 +855,8 @@ nearest_free_edge() { # <boxes-json> <output> <force:true|false>
              ([$a.x - $m.w + 1, ([$m.x, $a.x + $a.w - 1] | min)] | max)][] as $x |
             $m + {x: $x, y: ($a.y + $a.h)}, $m + {x: $x, y: ($a.y - $m.h)})]
         | map(. as $candidate | select(all($others[]; overlaps(.; $candidate) | not)))
+        | map(. as $candidate
+            | select(($connected | not) or connected_set($others + [$candidate])))
         | sort_by((.x - $m.x)*(.x - $m.x) + (.y - $m.y)*(.y - $m.y), .y, .x)
         | .[0] // error("no free edge for display " + $o)
       end' <<<"$1"
@@ -652,8 +940,9 @@ reflow_rotated() { # <cfg-json> <live-json> <output> <transform>
             | .x = (($cx - $n.w / 2) | round) | .y = (($cy - $n.h / 2) | round) else . end)
       end' <<<"$before") || return 1
   if [[ -n $(find_overlap "$rotated") ]] || { [[ $was_connected == true ]] && ! boxes_connected "$rotated"; }; then
-    # Keep the pivot position as the target; move only the rotated desktop.
-    placed=$(nearest_free_edge "$rotated" "$output" true 2> /dev/null) \
+    # Keep the pivot position as the target; move only the rotated desktop, and
+    # prefer the nearest edge that keeps the layout connected (B3).
+    placed=$(nearest_free_edge "$rotated" "$output" true "$was_connected" 2> /dev/null) \
       || die "no room to rotate $output without overlapping another display; use Arrange first"
     rotated=$(jq --argjson p "$placed" 'map(if .output == $p.output then $p else . end)' <<<"$rotated")
     [[ -z $(find_overlap "$rotated") ]] && { [[ $was_connected != true ]] || boxes_connected "$rotated"; } \
@@ -661,6 +950,56 @@ reflow_rotated() { # <cfg-json> <live-json> <output> <transform>
   fi
   jq --argjson boxes "$rotated" 'map(. as $c | ([$boxes[] | select(.output == $c.output)][0] // null) as $b
     | if $b != null then .position = "\($b.x)x\($b.y)" else . end)' <<<"$newcfg"
+}
+
+# A scale or mode change alters one desktop's logical footprint. Generalises
+# the rotation pivot: keep the target's row edge (left) or column edge (top),
+# slide the neighbours on that axis so their edges stay touching, centre the
+# target on the cross axis, then validate overlap and connectivity. If the
+# pivot would overlap or strand a desktop, fall back to the nearest valid free
+# edge. Every resolved active box is pinned so unpinned neighbours cannot
+# re-pack away. On failure it refuses before the caller writes anything (B2).
+reflow_footprint() { # <before-cfg> <after-cfg> <live-json> <output>
+  local before_cfg=$1 after_cfg=$2 lv=$3 output=$4
+  local before after was_connected=false reflowed placed
+  before=$(layout_boxes "$before_cfg" "$lv")
+  after=$(layout_boxes "$after_cfg" "$lv")
+  if jq -e --arg o "$output" --argjson b "$before" '
+      ([.[] | select(.output == $o)][0]) as $n | ([$b[] | select(.output == $o)][0]) as $m
+      | $n != null and $m != null and $n.w == $m.w and $n.h == $m.h' <<<"$after" > /dev/null; then
+    # Same logical footprint (e.g. a refresh-rate-only change): nothing moves.
+    printf '%s\n' "$after_cfg"
+    return
+  fi
+  boxes_connected "$before" && was_connected=true
+  reflowed=$(jq --arg o "$output" --argjson a "$after" '
+    ([.[] | select(.output == $o)][0]) as $m
+    | ([$a[] | select(.output == $o)][0]) as $n
+    | if $m == null or $n == null then error("footprint target has no active geometry") else . end
+    | ($n.w - $m.w) as $dw | ($n.h - $m.h) as $dh
+    | ($m.x + $m.w / 2) as $cx | ($m.y + $m.h / 2) as $cy
+    | if length == 1 then map(if .output == $o then .w = $n.w | .h = $n.h else . end)
+      elif (map(.y) | max) < (map(.y + .h) | min) then
+        # Shared row: keep the left edge, slide right-hand desktops by Δw.
+        map(if .output == $o then .w = $n.w | .h = $n.h | .y = (($cy - $n.h / 2) | round)
+            elif .x >= $m.x + $m.w then .x += $dw else . end)
+      elif (map(.x) | max) < (map(.x + .w) | min) then
+        # Shared column: keep the top edge, slide lower desktops by Δh.
+        map(if .output == $o then .w = $n.w | .h = $n.h | .x = (($cx - $n.w / 2) | round)
+            elif .y >= $m.y + $m.h then .y += $dh else . end)
+      else
+        map(if .output == $o then .w = $n.w | .h = $n.h
+            | .x = (($cx - $n.w / 2) | round) | .y = (($cy - $n.h / 2) | round) else . end)
+      end' <<<"$before") || return 1
+  if [[ -n $(find_overlap "$reflowed") ]] || { [[ $was_connected == true ]] && ! boxes_connected "$reflowed"; }; then
+    placed=$(nearest_free_edge "$reflowed" "$output" true "$was_connected" 2> /dev/null) \
+      || die "no room to place $output after its size change; adjust the layout with Arrange first"
+    reflowed=$(jq --argjson p "$placed" 'map(if .output == $p.output then $p else . end)' <<<"$reflowed")
+    [[ -z $(find_overlap "$reflowed") ]] && { [[ $was_connected != true ]] || boxes_connected "$reflowed"; } \
+      || die "no room to place $output after its size change; adjust the layout with Arrange first"
+  fi
+  jq --argjson boxes "$reflowed" 'map(. as $c | ([$boxes[] | select(.output == $c.output)][0] // null) as $b
+    | if $b != null then .position = "\($b.x)x\($b.y)" else . end)' <<<"$after_cfg"
 }
 
 # Parse a rotation request against the current transform. Degrees set the
@@ -767,8 +1106,12 @@ unwedge_outputs() { # <expected-json> — returns 0 iff every modeless output re
 # correct rendering. A position nudge would work too, but in a packed layout
 # any 1px move transiently overlaps a neighbor and trips Hyprland's error
 # overlay; the bounce has no such side effect.
+#
+# Safety (A3): bounce ONE changed output at a time, never risk the only usable
+# desktop, fall back to a full reload when a re-enable fails, and re-verify the
+# whole expected layout after every bounce so a damaged layout rolls back.
 relayout_changed() { # <live-before-json> <expected-json>
-  local before=$1 expected=$2 entry output live_before changed=()
+  local before=$1 expected=$2 entry output live_before changed=() usable o
   while read -r entry; do
     output=$(jq -r '.output' <<<"$entry")
     live_before=$(jq -c --arg o "$output" '[.[] | select(.name == $o)][0] // empty' <<<"$before")
@@ -782,14 +1125,46 @@ relayout_changed() { # <live-before-json> <expected-json>
     fi
   done < <(jq -c '.[] | select(.disabled != true)' <<<"$expected")
   ((${#changed[@]} > 0)) || return 0
-  local o
+  # A bounce momentarily switches the output off. With only one usable desktop
+  # there is nothing left to interact with, so skip the refresh entirely.
+  usable=$(jq '[.[] | select(.disabled != true)] | length' <<<"$expected")
+  (( usable > 1 )) || return 0
   for o in "${changed[@]}"; do
-    bounded_hyprctl eval "hl.monitor({ output = \"$o\", disabled = true })" > /dev/null 2>&1 || continue
+    # One output at a time: every other desktop stays usable throughout.
+    if ! bounded_hyprctl eval "hl.monitor({ output = \"$o\", disabled = true })" > /dev/null 2>&1; then
+      echo "monitor-switcher: could not bounce $o (client refresh); reloading the layout instead" >&2
+      checked_reload || return 1
+    else
+      sleep 1
+      if ! bounded_hyprctl eval "hl.monitor({ output = \"$o\", disabled = false })" > /dev/null 2>&1; then
+        echo "monitor-switcher: could not re-enable $o after its client-refresh bounce; reloading the layout instead" >&2
+        checked_reload || return 1
+      fi
+    fi
+    # A bounce must never leave a layout the user did not keep.
+    timeout -k 1 6 bash -o pipefail -c "$(declare -f verify_layout); verify_layout \"\$@\"" _ "$expected" \
+      || { echo "monitor-switcher: layout changed during the client-refresh bounce of $o" >&2; return 1; }
   done
-  sleep 1
-  for o in "${changed[@]}"; do
-    bounded_hyprctl eval "hl.monitor({ output = \"$o\", disabled = false })" > /dev/null 2>&1 || true
-  done
+  return 0
+}
+
+# Success path shared by the normal and the wedge-recovered apply: bounce the
+# changed clients first, then either stamp the Keep window (trials) or save the
+# recovery snapshot (ordinary applies) — never the other way round (A3/A5).
+apply_success() { # <expected> <live-before> <refresh:true|false>
+  local expected=$1 before=$2 refresh=$3
+  relayout_changed "$before" "$expected" || return 1
+  if [[ $refresh == true ]]; then
+    # Reload, verification, wedge recovery and the bounce are finished: only
+    # now does the user's 20-second Keep window start (A5).
+    PENDING=$(jq --argjson expected "$expected" --argjson expires "$(( $(date +%s) + 20 ))" \
+      '.appliedExpected = $expected | .expiresAt = $expires' <<<"$PENDING") \
+      || { echo "monitor-switcher: could not record the verified Keep window" >&2; return 1; }
+    save_pending || { echo "monitor-switcher: could not record the verified Keep window" >&2; return 1; }
+  else
+    (save_working "$expected") || echo "monitor-switcher: layout applied, but its recovery snapshot could not be saved" >&2
+  fi
+  return 0
 }
 
 # Recovery records are keyed by the connected hardware set, independent of
@@ -836,7 +1211,12 @@ save_working() {
   st=$(read_state) || return 1
   lv=$(live) || return 1
   key=$(working_key "$cfg" "$lv") || return 1
-  history=$(read_working) || return 1
+  # A corrupt/oversized recovery file must never block Keep forever (A6):
+  # start a fresh history instead of failing the user's confirmation.
+  if ! history=$(read_working); then
+    echo "monitor-switcher: ignoring invalid $WORKING_FILE; starting a new recovery history" >&2
+    history='[]'
+  fi
   record=$(jq -n --argjson key "$key" --arg cfg "$cfg" --arg st "$st" --argjson expected "$expected" \
     '{key: $key, config: $cfg, state: $st, expected: $expected}') || return 1
   jq --argjson record "$record" '[$record] + [.[] | select(.key != $record.key)] | .[:8]' <<<"$history" | write_file "$WORKING_FILE"
@@ -917,6 +1297,14 @@ cmd_migrate() {
   local old line rules="" wanted="" name
   old=$(safe_read "$GENERATED_FILE") || die "cannot read generated layout"
   grep -qx 'local layout_active = wanted_connected()' <<<"$old" && return 0
+  # Lua block comments (--[[ ... --]]): the line-by-line migration below only
+  # skips `--*` line comments, so it would un-comment the rules between the
+  # delimiters. Refuse the file instead (D9).
+  case $old in
+    *'[['*|*']]'*)
+      die "generated layout contains Lua block comments; not migrating (run 'monitor-switcher apply' to regenerate it)"
+      ;;
+  esac
   local re_name='"([A-Za-z0-9_.-]+)"'
   local re_off="^hl\\.monitor\\(\\{ output = $re_name, disabled = true \\}\\)\$"
   local re_on="^hl\\.monitor\\(\\{ output = $re_name, mode = \"([0-9]+x[0-9]+(@[0-9.]+)?|preferred)\", position = \"-?[0-9.]+x-?[0-9.]+\", scale = [0-9.]+, transform = [0-7] \\}\\)\$"
@@ -944,9 +1332,11 @@ apply() {
   lv=$(live)
   cfg=$(read_config | adopt_new "$lv")
   cfg=$(backfill_geometry "$cfg" "$lv")
+  cfg=$(normalize_config "$cfg" "$lv")
+  cfg=$(backfill_geometry "$cfg" "$lv")
   # Never overwrite the user's config with an empty derivation.
   [[ -n $cfg ]] || die "config derivation came back empty; $CONFIG_FILE left untouched"
-  persist_config "$cfg" "$lv"
+  persist_config "$cfg" "$lv" || die "could not update $CONFIG_FILE/$STATE_FILE"
   cfg=$(read_config)
 
   boxes=$(layout_boxes "$cfg" "$lv")
@@ -991,44 +1381,35 @@ apply() {
     wanted+="\"$output\", "
   done < <(jq -c '.[]' <<<"$cfg")
   generated=$(guarded_layout "$wanted" "$generated")
-  local previous=null
-  if [[ ${1:-} != refresh ]]; then
+  local previous=null refresh=false
+  [[ ${1:-} != refresh ]] || refresh=true
+  if [[ $refresh != true ]]; then
     guard_path "$GENERATED_FILE" || die "refusing unsafe generated layout path"
     if [[ -e $GENERATED_FILE ]]; then
       previous=$(safe_read "$GENERATED_FILE" | jq -Rs .) || die "cannot back up generated layout"
     fi
+    # Snapshot the errors that already exist, so only errors introduced by
+    # this apply can fail it (A1). Trials captured theirs before the PENDING file.
+    capture_configerrors_baseline
   fi
   printf '%s\n' "$generated" | write_file "$GENERATED_FILE" || return 1
 
-  if [[ ${1:-} == refresh ]]; then
-    # Validation/generation time must not consume the user's confirmation window.
-    PENDING=$(jq --argjson expected "$expected" --argjson expires "$(( $(date +%s) + 20 ))" '.expiresAt = $expires | .appliedExpected = $expected' <<<"$PENDING")
-    printf '%s\n' "$PENDING" | write_file "$PENDING_FILE"
-  fi
   if checked_reload; then
     if timeout -k 1 6 bash -o pipefail -c "$(declare -f verify_layout); verify_layout \"\$@\"" _ "$expected"; then
-      if [[ ${1:-} != refresh ]]; then
-        (save_working "$expected") || echo "monitor-switcher: layout applied, but its recovery snapshot could not be saved" >&2
-      fi
-      relayout_changed "$lv" "$expected"
-      return 0
-    fi
-    # Verification failed. If the signature is a wedged driver (an enabled,
-    # connected output stuck modeless), try a CRTC bounce once, then verify
-    # again before falling back to rollback.
-    if unwedge_outputs "$expected"; then
+      if apply_success "$expected" "$lv" "$refresh"; then return 0; fi
+      [[ $refresh != true ]] || return 1
+    elif unwedge_outputs "$expected"; then
       if timeout -k 1 6 bash -o pipefail -c "$(declare -f verify_layout); verify_layout \"\$@\"" _ "$expected"; then
         echo "monitor-switcher: recovered the wedged display output without a reboot" >&2
-        if [[ ${1:-} != refresh ]]; then
-          (save_working "$expected") || echo "monitor-switcher: layout applied, but its recovery snapshot could not be saved" >&2
-        fi
-        relayout_changed "$lv" "$expected"
-        return 0
+        if apply_success "$expected" "$lv" "$refresh"; then return 0; fi
+        [[ $refresh != true ]] || return 1
+      else
+        echo "monitor-switcher: applied layout verification failed (mode, scale, position or power did not match)" >&2
       fi
     else
       echo "monitor-switcher: the display driver rejected the layout (GPU wedge); recovery failed — a compositor restart or reboot is required" >&2
+      echo "monitor-switcher: applied layout verification failed (mode, scale, position or power did not match)" >&2
     fi
-    echo "monitor-switcher: applied layout verification failed (mode, scale, position or power did not match)" >&2
   fi
   # Refresh owns its full backup/watchdog rollback; ordinary callers restore config/state.
   [[ ${1:-} != refresh ]] || return 1
@@ -1077,8 +1458,10 @@ state_json() {
   if [[ $STATE_READ_ONLY == false ]]; then
     cfg=$(adopt_new "$lv" <<<"$cfg")
     cfg=$(backfill_geometry "$cfg" "$lv")
+    cfg=$(normalize_config "$cfg" "$lv")
+    cfg=$(backfill_geometry "$cfg" "$lv")
     [[ -n $cfg ]] || die "config derivation came back empty; $CONFIG_FILE left untouched"
-    persist_config "$cfg" "$lv"
+    persist_config "$cfg" "$lv" || die "could not update $CONFIG_FILE/$STATE_FILE"
     cfg=$(read_config)
     st=$(read_state)
   fi
@@ -1232,8 +1615,10 @@ prepare() {
   lv=$(live)
   cfg=$(read_config | adopt_new "$lv")
   cfg=$(backfill_geometry "$cfg" "$lv")
+  cfg=$(normalize_config "$cfg" "$lv")
+  cfg=$(backfill_geometry "$cfg" "$lv")
   [[ -n $cfg ]] || die "config derivation came back empty; $CONFIG_FILE left untouched"
-  persist_config "$cfg" "$lv"
+  persist_config "$cfg" "$lv" || die "could not update $CONFIG_FILE/$STATE_FILE"
   printf '%s\n' "$lv"
 }
 
@@ -1243,15 +1628,20 @@ cmd_move() { # <id> <XxY|left-of|right-of|above|below> [ref-id]
   output=$(resolve "$id")
   [[ -n $output ]] || die "unknown monitor: $id (not an output, alias, or number in $CONFIG_FILE)"
 
+  local backup newcfg alias
+  backup=$(read_config)
   if [[ $what =~ ^-?[0-9]+x-?[0-9]+$ ]]; then
+    # Explicit position: keep the user's exact origin (intentional gaps included).
     pos="$what"
+    newcfg=$(jq --arg o "$output" --arg p "$pos" \
+      'map(if .output == $o then . + {position: $p} else . end)' <<<"$backup")
   else
     [[ -n $ref ]] || die "move $what needs a reference monitor: move $id $what <id2>"
-    local refout boxes mine theirs
+    local refout boxes mine theirs moved newboxes collision
     refout=$(resolve "$ref")
     [[ -n $refout ]] || die "unknown monitor: $ref (not an output, alias, or number in $CONFIG_FILE)"
     [[ $refout != "$output" ]] || die "cannot move $output relative to itself"
-    boxes=$(layout_boxes "$(read_config)" "$lv")
+    boxes=$(layout_boxes "$backup" "$lv")
     mine=$(jq -c --arg o "$output" '[.[] | select(.output == $o)][0] // empty' <<<"$boxes")
     theirs=$(jq -c --arg o "$refout" '[.[] | select(.output == $o)][0] // empty' <<<"$boxes")
     [[ -n $mine && -n $theirs ]] || die "both monitors must be connected and enabled for relative moves"
@@ -1262,12 +1652,21 @@ cmd_move() { # <id> <XxY|left-of|right-of|above|below> [ref-id]
       below)    pos=$(jq -r '"\(.x)x\(.y + .h)"' <<<"$theirs") ;;
       *) die "unknown direction: $what (want XxY, left-of, right-of, above, below)" ;;
     esac
+    # Relative moves pin EVERY resolved active box (B7): an unpinned follower
+    # would otherwise re-pack away from the moved monitor and disconnect the
+    # layout. Refuse before writing if the result overlaps or is disconnected.
+    moved=$(jq -c --arg p "$pos" --arg o "$output" '
+      (. as $m | ($p | capture("^(?<x>-?[0-9]+)x(?<y>-?[0-9]+)$")) as $q
+      | {output: $m.output, x: ($q.x | tonumber), y: ($q.y | tonumber), w: $m.w, h: $m.h})' <<<"$mine")
+    newboxes=$(jq --arg o "$output" --argjson mv "$moved" 'map(if .output == $o then $mv else . end)' <<<"$boxes")
+    collision=$(find_overlap "$newboxes")
+    [[ -z $collision ]] || die "refusing to move $output there: $collision"
+    if boxes_connected "$boxes"; then
+      boxes_connected "$newboxes" || die "display edges must touch so the pointer can move between screens"
+    fi
+    newcfg=$(jq --argjson boxes "$newboxes" 'map(. as $c | ([$boxes[] | select(.output == $c.output)][0] // null) as $b
+      | if $b != null then .position = "\($b.x)x\($b.y)" else . end)' <<<"$backup")
   fi
-
-  local backup newcfg alias
-  backup=$(read_config)
-  newcfg=$(jq --arg o "$output" --arg p "$pos" \
-    'map(if .output == $o then . + {position: $p} else . end)' <<<"$backup")
   printf '%s\n' "$newcfg" | write_file "$CONFIG_FILE"
   # Subshell: die inside apply exits the subshell, not us — rollback runs.
   if ! (apply); then
@@ -1279,10 +1678,10 @@ cmd_move() { # <id> <XxY|left-of|right-of|above|below> [ref-id]
 }
 
 cmd_swap() { # <a> <b>
-  # Exchange two monitors' places in the packing order and drop any pinned
-  # positions on both: the pair re-packs, which cannot overlap by
-  # construction. (Exchanging raw origins would overlap whenever the two
-  # logical widths differ.)
+  # Exchange two monitors' places in the packing order and clear EVERY pin, so
+  # the whole desk re-packs as one row. Swapping only the pair while other
+  # monitors stay pinned can overlap whenever the logical widths differ (B8);
+  # resetting the arrangement is deterministic and always valid.
   local lv oa ob backup newcfg
   lv=$(prepare)
   oa=$(resolve "$1")
@@ -1296,14 +1695,15 @@ cmd_swap() { # <a> <b>
     (map(.output) | index($oa)) as $ia
     | (map(.output) | index($ob)) as $ib
     | .[$ia] as $a | .[$ib] as $b
-    | .[$ia] = ($b | del(.position)) | .[$ib] = ($a | del(.position))' <<<"$backup")
+    | .[$ia] = $b | .[$ib] = $a
+    | map(del(.position))' <<<"$backup")
   printf '%s\n' "$newcfg" | write_file "$CONFIG_FILE"
   # Subshell: die inside apply exits the subshell, not us — rollback runs.
   if ! (apply); then
     printf '%s\n' "$backup" | write_file "$CONFIG_FILE"
     die "swap reverted; config and layout unchanged"
   fi
-  echo "swapped $oa and $ob in the packing order (pins cleared; 'move' to re-pin)"
+  echo "swapped $oa and $ob in the packing order (all pins cleared; layout re-packed)"
 }
 
 cmd_pack() {
@@ -1323,15 +1723,34 @@ cmd_pack() {
 # Hyprland only accepts scales that divide the mode into whole logical
 # pixels (1/120 steps): clean scales are divisors of gcd(w*120, h*120).
 # Round the request UP to the nearest clean value (mirrors
-# omarchy-hyprland-monitor-scaling, so panel pills and CLI agree).
-clean_scale() { # <scale> <mode-w> <mode-h>
+# omarchy-hyprland-monitor-scaling, so panel pills and CLI agree), but never
+# above the validator's 5.0 limit — round down in that case (B9).
+clean_scale() { # <scale> <mode-w> <mode-h> — stdout: 0.25..5, or failure
   awk -v scale="$1" -v width="$2" -v height="$3" '
     function gcd(a, b, t) { while (b) { t = a % b; a = b; b = t } return a }
-    BEGIN {
-      g = gcd(width * 120, height * 120)
-      k = int(scale * 120 + 0.5)
+    function divisor_at_most(g, k) {
       if (k > g) k = g
-      while (g % k != 0) k++
+      while (k > 1 && g % k != 0) k--
+      return k
+    }
+    BEGIN {
+      # A rate-less configured mode can leave the geometry unknown: refuse
+      # here instead of dividing by zero (A8).
+      if (width <= 0 || height <= 0) exit 1
+      g = gcd(width * 120, height * 120)
+      if (g <= 0) exit 1
+      limit = 600 # 5.0 * 120
+      k = int(scale * 120 + 0.5)
+      if (k < 1) k = 1
+      if (k > limit) {
+        k = divisor_at_most(g, limit)
+      } else {
+        kk = k
+        while (kk <= limit && g % kk != 0) kk++
+        if (kk <= limit) k = kk
+        else k = divisor_at_most(g, limit)
+      }
+      if (k < 1 || k > limit) exit 1
       printf "%g\n", k / 120
     }'
 }
@@ -1352,11 +1771,17 @@ cmd_scale() { # <id> <factor>
         (.mode | capture("^(?<w>[0-9]+)x(?<h>[0-9]+)") | "\(.w) \(.h)")
       else "\(.mode_w // 0) \(.mode_h // 0)" end')"
   [[ $mw != 0 && $mh != 0 ]] || die "no mode geometry for $output — pin an explicit mode first"
-  clean=$(clean_scale "$factor" "$mw" "$mh")
+  clean=$(clean_scale "$factor" "$mw" "$mh") || die "cannot compute a clean scale for $output (mode geometry $mw x $mh)"
+  [[ -n $clean ]] || die "cannot compute a clean scale for $output (mode geometry $mw x $mh)"
+  awk -v s="$clean" 'BEGIN { exit !(s >= 0.25 && s <= 5) }' \
+    || die "cannot compute a clean scale in 0.25–5 for $output (got: $clean)"
 
   backup=$(read_config)
   newcfg=$(jq --arg o "$output" --argjson s "$clean" \
     'map(if .output == $o then . + {scale: $s} else . end)' <<<"$backup")
+  # A footprint change must keep the layout usable: reflow neighbours and pin
+  # every resolved box before anything is written (B2).
+  newcfg=$(reflow_footprint "$backup" "$newcfg" "$lv" "$output") || return 1
   printf '%s\n' "$newcfg" | write_file "$CONFIG_FILE"
   # Subshell: die inside apply exits the subshell, not us — rollback runs.
   # A scale change reflows packing and can collide with pinned positions;
@@ -1405,7 +1830,7 @@ refresh_exit() {
   trap - EXIT HUP INT TERM
   if (( status != 0 )) && [[ $PENDING != null ]]; then
     echo "monitor-switcher: refresh failed; restoring previous config and generated layout" >&2
-    restore_refresh "$(jq -r .token <<<"$PENDING")" || true
+    restore_refresh "$(jq -r .token <<<"$PENDING")" auto || true
   fi
   exit "$status"
 }
@@ -1417,10 +1842,10 @@ cmd_refresh() { # <id> <value> [refresh|mode|scale] — shared watchdog transact
     rate=$(jq -en --arg r "$value" '$r | tonumber | select(isfinite and . > 0)') \
       || die "refresh rate must be a positive finite number"
   fi
+  lv=$(prepare) # settle + reconcile + normalise config before computing
   cfg=$(read_config)
   output=$(resolve "$id")
   [[ -n $output ]] || die "unknown monitor: $id"
-  lv=$(live)
   st=$(read_state)
   jq -e --arg o "$output" --arg kind "$kind" --argjson st "$st" '
     any(.[]; .name == $o and .disabled != true and ($kind == "mode" or (.width > 0 and .height > 0)))
@@ -1442,16 +1867,30 @@ cmd_refresh() { # <id> <value> [refresh|mode|scale] — shared watchdog transact
         || die "scale must be a number between 0.25 and 5"
       mode=$(resolved_mode "$(jq -c --arg o "$output" '.[] | select(.output == $o)' <<<"$cfg")" \
         "$(jq -c --arg o "$output" '.[] | select(.name == $o)' <<<"$lv")")
+      # A hand-edited mode without @rate is valid config but gives no geometry
+      # for clean_scale; refuse cleanly instead of dividing by zero (A8).
+      [[ $mode =~ ^[0-9]+x[0-9]+@[0-9]+([.][0-9]+)?$ ]] \
+        || die "$output's configured mode (${mode:-none}) has no refresh rate; pin an explicit WxH@Hz mode first"
       ;;
   esac
   info=$(jq --arg m "$mode" '. + ($m | capture("^(?<w>[0-9]+)x(?<h>[0-9]+)@(?<r>[0-9.]+)$")
-    | {configuredWidth: (.w | tonumber), configuredHeight: (.h | tonumber), rate: (.r | tonumber)})' <<<"$info")
-  rate=$(jq -r .rate <<<"$info")
+    | {configuredWidth: (.w | tonumber), configuredHeight: (.h | tonumber), rate: (.r | tonumber)})' <<<"$info") \
+    || die "cannot resolve the mode geometry for $output"
+  rate=$(jq -r '.rate // empty' <<<"$info") || die "cannot resolve the mode geometry for $output"
   clean=$(jq -r --arg o "$output" '.[] | select(.output == $o) | .scale // 1' <<<"$cfg")
   [[ $kind != scale ]] || clean=$value
-  clean=$(clean_scale "$clean" "$(jq -r .configuredWidth <<<"$info")" "$(jq -r .configuredHeight <<<"$info")")
+  local cw ch
+  cw=$(jq -r '.configuredWidth // 0' <<<"$info")
+  ch=$(jq -r '.configuredHeight // 0' <<<"$info")
+  [[ $cw =~ ^[0-9]+$ && $ch =~ ^[0-9]+$ && $cw -gt 0 && $ch -gt 0 ]] \
+    || die "no trusted mode geometry for $output; pin an explicit mode first"
+  clean=$(clean_scale "$clean" "$cw" "$ch") || die "cannot compute a clean scale for $output"
+  [[ -n $clean ]] || die "cannot compute a clean scale for $output"
   newcfg=$(jq --arg o "$output" --arg m "$mode" --argjson s "$clean" \
     'map(if .output == $o then .mode = $m | .scale = $s | del(.mode_w, .mode_h) else . end)' <<<"$cfg")
+  # Keep the layout usable and pin every resolved box (B2); a failed reflow
+  # refuses before the transaction is created or anything is written.
+  newcfg=$(reflow_footprint "$cfg" "$newcfg" "$lv" "$output") || return 1
   collision=$(find_overlap "$(layout_boxes "$newcfg" "$lv")")
   [[ -z $collision ]] || die "refusing to apply overlapping layout: $collision"
   start_trial "$newcfg" "$output" "$mode"
@@ -1518,10 +1957,15 @@ start_trial() { # <new-config> <output> <mode-or-arrangement>
   backup=$(safe_read "$CONFIG_FILE" | jq -Rs .) || die "cannot back up config"
   token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
   [[ $token =~ ^[a-f0-9]{32}$ ]] || die "could not generate refresh token"
+  # Record the compositor errors that are already present, so the trial's own
+  # apply and its rollback only fail on errors this change introduced (A1).
+  capture_configerrors_baseline
   PENDING=$(jq -n --arg token "$token" --arg output "$output" --arg mode "$mode" \
-    --argjson expires "$(( $(date +%s) + 20 ))" --argjson config "$backup" --argjson generated "$generated" \
-    --arg state "$previous_state" --argjson expected "$expected" \
-    '{token: $token, output: $output, mode: $mode, expiresAt: $expires, config: $config, generated: $generated, state: $state, expected: $expected}')
+    --argjson expires "$(( $(date +%s) + 120 ))" --argjson config "$backup" --argjson generated "$generated" \
+    --arg state "$previous_state" --argjson expected "$expected" --argjson baseline "$BASELINE_ERRORS" \
+    '{token: $token, output: $output, mode: $mode, expiresAt: $expires, config: $config,
+      generated: $generated, state: $state, expected: $expected, baselineErrors: $baseline,
+      rollbackAttempts: 0, stalled: false}')
   (( $(LC_ALL=C printf '%s\n' "$PENDING" | wc -c) <= MAX_FILE_BYTES )) || die "refresh backup is too large"
   printf '%s\n' "$PENDING" | write_file "$PENDING_FILE"
   trap 'refresh_exit $?' EXIT
@@ -1540,25 +1984,42 @@ start_trial() { # <new-config> <output> <mode-or-arrangement>
 cmd_confirm() {
   require_token "$1"
   if rollback_required; then
-    if restore_refresh "$1" >&2; then
+    # A manual Keep after expiry still performs the rollback (and can retry a
+    # stalled one); it can never keep an expired change.
+    if restore_refresh "$1" manual >&2; then
       echo "monitor-switcher: preview expired or reverted; previous settings restored; confirmation refused" >&2
       exit 76
     fi
     die "rollback is still pending; confirmation refused; retry Revert"
   fi
   local expected
-  expected=$(jq -c ".appliedExpected // []" <<<"$PENDING")
-  [[ $expected != "[]" ]] || expected=$(expected_live "$(live)")
+  # Without the recorded verification target, the unchanged live layout would
+  # be verified against itself and Keep could accept a change that never
+  # reached the displays (A12).
+  expected=$(jq -c '.appliedExpected // empty' <<<"$PENDING")
+  [[ -n $expected ]] || die "pending change has no recorded verification target; use Revert"
+  jq -e 'type == "array" and length > 0' <<<"$expected" > /dev/null 2>&1 \
+    || die "pending change has an invalid verification target; use Revert"
   verify_restored "$expected" || die "display state changed during the preview; use Revert"
-  (save_working "$expected") || die "cannot save the verified layout; confirmation retained, retry Keep or Revert"
-  remove_file "$PENDING_FILE"
+  # Finalize first: a corrupt recovery snapshot must never block Keep (A6).
+  remove_file "$PENDING_FILE" || die "cannot finalize the confirmed change; retry Keep or Revert"
   PENDING=null
+  (save_working "$expected") \
+    || echo "monitor-switcher: refresh confirmed, but its recovery snapshot could not be saved" >&2
   echo "refresh confirmed; saved mode kept"
+}
+
+cmd_revert() { # User action: resets the automatic rollback-attempt cap (A1).
+  require_token "$1"
+  restore_refresh "$1" manual
 }
 
 usage() {
   # Single-source: print the header comment's Usage block, robust to edits.
-  sed -n '/^# Usage:/,/^#   SUPER\+SHIFT\+CTRL/p' "$0" | sed 's/^# \{0,1\}//'
+  # The end marker is the last generated-file line: a literal '+' is needed in
+  # BRE (a `\+` quantifier never matches, which used to print the whole script,
+  # A15/E4), and the range must include the file list.
+  sed -n '/^# Usage:/,/monitor-switcher\.lua  (GENERATED)/p' "$0" | sed 's/^# \{0,1\}//'
   exit 1
 }
 
@@ -1575,7 +2036,7 @@ if [[ $PENDING != null ]]; then STATE_READ_ONLY=true; fi
 if rollback_required; then
   case ${1:-} in
     confirm|revert) ;; # These validate their token before attempting recovery.
-    *) restore_refresh "$(jq -r .token <<<"$PENDING")" >&2 || true ;;
+    *) restore_refresh "$(jq -r .token <<<"$PENDING")" auto >&2 || true ;;
   esac
 fi
 if [[ $PENDING != null ]]; then
@@ -1604,7 +2065,7 @@ case "${1:-}" in
   refresh) [[ $# -eq 3 ]] || usage; cmd_refresh "$2" "$3" ;;
   rotate)  [[ $# -eq 3 ]] || usage; cmd_rotate "$2" "$3" ;;
   confirm) [[ $# -eq 2 ]] || usage; cmd_confirm "$2" ;;
-  revert)  [[ $# -eq 2 ]] || usage; restore_refresh "$2" ;;
+  revert)  [[ $# -eq 2 ]] || usage; cmd_revert "$2" ;;
   recover) cmd_recover ;;
   apply)   apply ;;
   migrate) cmd_migrate ;;

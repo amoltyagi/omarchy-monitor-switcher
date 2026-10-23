@@ -1,2 +1,6 @@
 # Machine-specific recovery history; public release notes live in RELEASE-NOTES.md.
 /RECOVERY-NOTES.md
+
+# Python bytecode (Night Light helper and its tests).
+__pycache__/
+*.pyc

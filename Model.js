@@ -22,10 +22,30 @@ function settingError(label, exitCode, output, crashed) {
   return label + " failed." + (detail ? " " + detail : " Please try again.")
 }
 
+// Keep the specific reason the Night Light service reported; only fall back to
+// a generic exit/watchdog message when no error is already present.
+function nightLightFailureMessage(existing, fallback) {
+  var text = existing === null || existing === undefined ? "" : String(existing).trim()
+  return text !== "" ? text : String(fallback || "")
+}
+
 function clampBrightness(value) {
   var n = Number(value)
   if (!isFinite(n)) return 1
   return Math.max(1, Math.min(100, Math.round(n)))
+}
+
+// IPC brightness only accepts the documented integer percent (1–100) as a
+// string. "50%", "+5%", "", NaN and out-of-range values must not change it.
+function parseBrightness(value) {
+  var error = "Brightness expects a whole number from 1 to 100."
+  if (value === null || value === undefined || typeof value === "boolean")
+    return { percent: 0, error: error }
+  var text = String(value).trim()
+  if (!/^[0-9]{1,3}$/.test(text)) return { percent: 0, error: error }
+  var percent = Number(text)
+  if (percent < 1 || percent > 100) return { percent: 0, error: error }
+  return { percent: percent, error: "" }
 }
 
 function normalizeScale(scale) {
@@ -349,6 +369,35 @@ function actionFeedback(exitCode, output) {
   return {error: text.replace(/^monitor-switcher:\s*/gm, '') || 'The display change could not be applied.', notice: '', kind: ''}
 }
 
+// The one-time boot-guard migration is idempotent. Exit 75 only means a trial
+// owns the config right now, so retry later instead of reporting a failure.
+// Success and no-ops stay silent; anything else becomes non-blocking text.
+function migrateFeedback(exitCode, output, crashed) {
+  if (exitCode === 75) return {retry: true, notice: ''}
+  if (exitCode === 0 && !crashed) return {retry: false, notice: ''}
+  return {retry: false, notice: settingError('Layout upgrade', exitCode, output, crashed)}
+}
+
+// A trial started outside Arrange (recovery, rotation, resolution, scale) must
+// show its own Keep/Revert. Arrange hides the gallery that carries the
+// confirmation, so it cannot stay on for a pending trial of another kind.
+function arrangingForPending(arranging, pending) {
+  if (!pending) return arranging
+  return pending.kind === 'arrangement'
+}
+
+// Vertical keyboard movement between sections. The index is only reset when
+// the section actually changes: Up on the first section (the confirmation row)
+// must stay on Revert instead of jumping to Keep.
+function sectionCursor(sections, section, index, dy, counts) {
+  if (!Array.isArray(sections) || sections.length === 0) return {section: section, index: index}
+  var current = sections.indexOf(section)
+  var next = Math.max(0, Math.min(sections.length - 1, current + dy))
+  if (next === current) return {section: section, index: index}
+  var count = counts && Number(counts[next]) > 0 ? Math.floor(Number(counts[next])) : 1
+  return {section: sections[next], index: dy < 0 ? count - 1 : 0}
+}
+
 function arrangementBoxes(monitors) {
   return monitors.filter(function(m) { return m.usable }).map(function(m) {
     var rotated = Number(m.liveTransform || 0) % 2
@@ -437,7 +486,9 @@ if (typeof module !== "undefined") {
     contrastText: contrastText,
     settingCommand: settingCommand,
     settingError: settingError,
+    nightLightFailureMessage: nightLightFailureMessage,
     clampBrightness: clampBrightness,
+    parseBrightness: parseBrightness,
     normalizeScale: normalizeScale,
     cleanScale: cleanScale,
     matchingScaleIndex: matchingScaleIndex,
@@ -461,6 +512,9 @@ if (typeof module !== "undefined") {
     cardChoices: cardChoices,
     settingIsCurrent: settingIsCurrent,
     actionFeedback: actionFeedback,
+    migrateFeedback: migrateFeedback,
+    arrangingForPending: arrangingForPending,
+    sectionCursor: sectionCursor,
     arrangementBoxes: arrangementBoxes,
     arrangementView: arrangementView,
     boxesTouch: boxesTouch,

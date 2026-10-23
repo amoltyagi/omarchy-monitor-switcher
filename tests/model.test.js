@@ -237,3 +237,73 @@ test('rotation choices, labels and current-value matching', () => {
   assert.equal(Model.settingIsCurrent({usable: true, liveTransform: 5}, 'rotation', '90'), true)
   assert.equal(Model.settingIsCurrent({usable: false, liveTransform: 1}, 'rotation', '90'), false)
 })
+
+test('a trial started outside Arrange leaves Arrange so its Keep/Revert is visible', () => {
+  const recovery = {token: 't', mode: 'recovery', expiresAt: 1, reverting: false}
+  assert.equal(Model.arrangingForPending(true, recovery), false)
+  assert.equal(Model.arrangingForPending(true, {token: 't', mode: 'rotation:1', kind: 'rotation'}), false)
+  assert.equal(Model.arrangingForPending(true, {token: 't', mode: '3840x2160@60'}), false)
+  assert.equal(Model.arrangingForPending(false, recovery), false)
+  // The arrangement trial itself still opens and stays in Arrange.
+  assert.equal(Model.arrangingForPending(true, {token: 't', mode: 'arrangement', kind: 'arrangement'}), true)
+  assert.equal(Model.arrangingForPending(false, {token: 't', mode: 'arrangement', kind: 'arrangement'}), true)
+  // Clearing a trial must not throw the user out of Arrange.
+  assert.equal(Model.arrangingForPending(true, null), true)
+  assert.equal(Model.arrangingForPending(false, null), false)
+})
+
+test('confirmation cursor keeps its selection unless the section actually changes', () => {
+  const sections = ['confirmation', 'monitors', 'brightness', 'textsize']
+  const counts = [2, 2, 1, 1]
+  // Up on the first section used to wrap the selection onto Keep (index 1).
+  assert.deepEqual(Model.sectionCursor(sections, 'confirmation', 0, -1, counts), {section: 'confirmation', index: 0})
+  assert.deepEqual(Model.sectionCursor(sections, 'confirmation', 1, 1, counts), {section: 'monitors', index: 0})
+  // Moving up into a section still selects its last item, as before.
+  assert.deepEqual(Model.sectionCursor(sections, 'monitors', 0, -1, counts), {section: 'confirmation', index: 1})
+  // Down from the last section cannot move anywhere: the index is untouched.
+  assert.deepEqual(Model.sectionCursor(sections, 'textsize', 0, 1, counts), {section: 'textsize', index: 0})
+  assert.deepEqual(Model.sectionCursor(['confirmation'], 'confirmation', 1, -1, [2]), {section: 'confirmation', index: 1})
+  // An unknown section keeps the previous fallback: first section, edge index.
+  assert.deepEqual(Model.sectionCursor(sections, 'missing', 0, 1, counts), {section: 'confirmation', index: 0})
+  assert.deepEqual(Model.sectionCursor(sections, 'missing', 0, -1, counts), {section: 'confirmation', index: 1})
+  assert.deepEqual(Model.sectionCursor([], 'monitors', 0, 1, []), {section: 'monitors', index: 0})
+})
+
+test('IPC brightness accepts only a documented whole percentage without touching others', () => {
+  assert.deepEqual(Model.parseBrightness('50'), {percent: 50, error: ''})
+  assert.deepEqual(Model.parseBrightness('1'), {percent: 1, error: ''})
+  assert.deepEqual(Model.parseBrightness('100'), {percent: 100, error: ''})
+  assert.deepEqual(Model.parseBrightness(' 42 '), {percent: 42, error: ''})
+  for (const invalid of ['50%', '+5%', '-5', '', '   ', '0', '101', '1000', 'NaN', 'Infinity', '50.5', '5e1', 'abc', null, undefined, true]) {
+    const result = Model.parseBrightness(invalid)
+    assert.equal(result.percent, 0)
+    assert.match(result.error, /1 to 100/)
+  }
+})
+
+test('a refused boot-guard migration is surfaced while a pending trial is retried', () => {
+  assert.deepEqual(Model.migrateFeedback(0, '', false), {retry: false, notice: ''})
+  // Success text is never repeated as a notice ("do not report success/no-op").
+  assert.deepEqual(Model.migrateFeedback(0, 'monitor-switcher: added the boot guard to the saved layout', false),
+    {retry: false, notice: ''})
+  assert.deepEqual(Model.migrateFeedback(75, 'display change pending', false), {retry: true, notice: ''})
+  const refused = Model.migrateFeedback(1, 'monitor-switcher: generated layout has unrecognised content; not migrating', false)
+  assert.equal(refused.retry, false)
+  assert.match(refused.notice, /Layout upgrade failed/)
+  assert.match(refused.notice, /unrecognised content/)
+  assert.match(Model.migrateFeedback(124, '', false).notice, /timed out/)
+  assert.match(Model.migrateFeedback(0, '', true).notice, /failed/)
+})
+
+test('Night Light failures keep their specific reason instead of the generic message', () => {
+  assert.equal(Model.nightLightFailureMessage('Night Light: 5', 'Night Light stopped. Reopen the panel to retry.'),
+    'Night Light: 5')
+  assert.equal(Model.nightLightFailureMessage('  gamma unavailable  ', 'Night Light stopped. Reopen the panel to retry.'),
+    'gamma unavailable')
+  assert.equal(Model.nightLightFailureMessage('', 'Night Light stopped. Reopen the panel to retry.'),
+    'Night Light stopped. Reopen the panel to retry.')
+  assert.equal(Model.nightLightFailureMessage(null, 'fallback'), 'fallback')
+  assert.equal(Model.nightLightFailureMessage(undefined, 'fallback'), 'fallback')
+  assert.equal(Model.nightLightFailureMessage('   ', 'fallback'), 'fallback')
+  assert.equal(Model.nightLightFailureMessage('', ''), '')
+})

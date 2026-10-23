@@ -9,10 +9,12 @@ function fixture() {
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../PanelRegistry.js'), 'utf8')
     .replace(/^\.pragma library\s*/, ''), registry)
   function panel(screenName) {
-    const p = { screenName, opened: false, reads: 0, stateError: '',
+    const p = { screenName, opened: false, reads: 0, stateError: '', nightLightRestarts: 0, migrateRetries: 0,
       refresh() { this.reads++ },
       acceptNightLight(state) { this.nightLight = state },
       writeNightLight(output, value) { this.request = {output, value} },
+      restartNightLight() { this.nightLightRestarts++ },
+      retryMigrate() { this.migrateRetries++ },
       acceptSnapshot(state) { this.state = state; this.stateError = '' } }
     registry.register(p)
     return p
@@ -135,4 +137,41 @@ test('night light routes to one owner and publishes independent monitor state to
   assert.equal(a.nightLight, state)
   assert.equal(b.nightLight, state)
   assert.equal(b.nightLightBusy, false)
+})
+
+test('reopening from any screen asks the current IPC owner to restart Night Light', () => {
+  const {registry: r, panel} = fixture()
+  const primary = panel('DP-1'), secondary = panel('DP-2')
+  assert.equal(r.restartNightLight(), true)
+  assert.equal(primary.nightLightRestarts, 1)
+  assert.equal(secondary.nightLightRestarts, 0)
+  // Hotplug moves IPC ownership; a reopen on the new screen must still retry.
+  r.unregister(primary)
+  assert.equal(secondary.ipcOwner, true)
+  assert.equal(r.restartNightLight(), true)
+  assert.equal(secondary.nightLightRestarts, 1)
+  // No panel left: report that nothing was asked instead of throwing.
+  r.unregister(secondary)
+  assert.equal(r.restartNightLight(), false)
+})
+
+test('an owner that cannot restart Night Light fails closed', () => {
+  const {registry: r, panel} = fixture()
+  const owner = panel('DP-1')
+  delete owner.restartNightLight
+  assert.equal(r.ipcOwnerPanel(), owner)
+  assert.equal(r.restartNightLight(), false)
+})
+
+test('any screen can ask the IPC owner to retry a deferred migration', () => {
+  const {registry: r, panel} = fixture()
+  const primary = panel('DP-1'), secondary = panel('DP-2')
+  assert.equal(r.retryMigrate(), true)
+  assert.equal(primary.migrateRetries, 1)
+  assert.equal(secondary.migrateRetries, 0)
+  r.unregister(primary)
+  assert.equal(r.retryMigrate(), true)
+  assert.equal(secondary.migrateRetries, 1)
+  r.unregister(secondary)
+  assert.equal(r.retryMigrate(), false)
 })

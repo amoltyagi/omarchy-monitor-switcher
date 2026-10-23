@@ -1,17 +1,27 @@
-# Monitor Switcher handoff — 2026-09-16
+# Monitor Desk handoff — historical engineering log
+
+> **Historical engineering log.** This file records how the plugin was built; it
+> is not current documentation. The current release is manifest `3.3.0`, public
+> name **Monitor Desk** (renamed in 3.2.1 — earlier entries still say "Monitor
+> Switcher"). Statements below describe the tree as it was when written and may be
+> stale. See [README.md](README.md), [CHANGELOG.md](CHANGELOG.md) and
+> [UPSTREAM.md](UPSTREAM.md) for current behavior.
 
 ## Entry point and working-tree state
 
-Real installed repository: `/home/case/Work/omarchy-monitor-switcher`.
-Installed plugin symlink: `/home/case/.config/omarchy/plugins/case.monitor-switcher`.
-Project mirror: `/home/case/.codex/.chatgpt-projects/g-p-6aaa6f83ed6c8191be2cca61c2983ad2`.
+Repository (local checkout): `~/Work/omarchy-monitor-switcher`.
+Installed plugin symlink: `~/.config/omarchy/plugins/case.monitor-switcher`.
+Project mirror: `~/.codex/.chatgpt-projects/<project-id>` (local-only; not part
+of the repository).
 The mirror's `sources/` is read-only. No synced source was changed.
 
 The repository already had substantial uncommitted work when this task began
 (per-output night light, detached actions, recovery and UI work). Preserve it.
 The user subsequently authorized committing all changes and pushing to GitHub.
-The release is 3.1.0; the public name is simply Monitor Switcher. Existing
-release/history claims in RECOVERY-NOTES.md refer to prior work.
+At the time of this entry the release was 3.1.0 and the public name was Monitor
+Switcher (later renamed to Monitor Desk; current release 3.3.0). Existing
+release/history claims in RECOVERY-NOTES.md (a local-only, git-ignored file)
+refer to prior work.
 
 ## User requests handled
 
@@ -112,7 +122,7 @@ node --test --test-isolation=none tests/*.test.js
 node --test --test-isolation=none --test-name-pattern='returning' tests/backend.test.js
 QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software QT_QPA_PLATFORMTHEME= /usr/lib/qt6/bin/qmltestrunner -input tests/ui -import tests/ui/imports
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_*.py'
-bash -n bin/monitor-switcher bin/monitor-action
+for f in bin/monitor-switcher bin/monitor-action; do bash -n "$f"; done
 git diff --check
 ```
 
@@ -170,7 +180,7 @@ the shell file while a long-lived recovery process was still reading it. Its
 error was a transient syntax error at a moved line, not a failed geometry or
 rollback assertion. The same case passed immediately against the unchanged file.
 Final full-suite verification therefore used a frozen copy under
-`/tmp/monitor-fix/frozen/` to prevent mid-execution edits.
+`$TMPDIR/monitor-fix/frozen/` to prevent mid-execution edits.
 
 No live middle-monitor failure was deliberately induced; placement and failure
 rollback were exercised through the fail-closed compositor fixture. All physical
@@ -196,9 +206,10 @@ IPC. Original Night Light preferences were restored afterward, and the temporary
 Acer activation was undone. MSI and LG were active before and after capture.
 
 README, manifest, release notes, changelog, attribution/component documentation
-and screenshot provenance have been updated for 3.1.0. Branding is “Monitor
-Switcher” without a version suffix; the manifest/tag retain semantic versions.
-No external marketplace messages were sent as part of this publication task.
+and screenshot provenance have been updated for 3.1.0. At that release, branding
+was “Monitor Switcher” without a version suffix; the manifest/tag retain semantic
+versions. No external marketplace messages were sent as part of this publication
+task.
 
 ## Publication complete
 
@@ -209,7 +220,7 @@ Tag: `v3.1.0`.
 Release: https://github.com/amoltyagi/omarchy-monitor-switcher/releases/tag/v3.1.0
 Public title: **Monitor Switcher — Independent Night Light**.
 
-The release is published (not a draft) and all five screenshot/preview attachments
+The release was published (not a draft) and all five screenshot/preview attachments
 were verified: preview.png, preview-detail.png, displays.png, night-light.png,
 arrangement.png. Release-body images use immutable URLs at the implementation
 commit. Main README embeds the replacement previews at their existing paths.
@@ -247,7 +258,7 @@ The release title becomes “Monitor Switcher — Your displays. One place.”
 Acer was temporarily activated at its saved mode/scale for the examples, then
 returned to its original disabled state. Night Light preferences were backed up
 and restored. Neither the theme nor saved monitor configuration was changed.
-This is an artwork/documentation correction; version remains 3.1.0. Its tag
+This was an artwork/documentation correction; the version remained 3.1.0. Its tag
 still identifies the released implementation, while updated artwork is committed
 on main and referenced by immutable commit URLs in the edited release body.
 The GitHub release attachments are replaced by just the three reviewed previews.
@@ -307,7 +318,7 @@ The GitHub release attachments are replaced by just the three reviewed previews.
   x=980,y=29). The desktop crop starts at x=700. SVGs draw the shadow from a
   blurred rect, so panel pixels stay identical to the capture. Wait for
   `actionRunning == false` before capture (after a focus action the panel is
-  briefly dimmed). The capture helpers were `/tmp/monitor-fix/cap2.sh`.
+  briefly dimmed). The capture helpers were `$TMPDIR/monitor-fix/cap2.sh`.
 
 ## 3.2.2 — Boot guard for unplugged selections (October 11, 2026)
 
@@ -382,5 +393,60 @@ The GitHub release attachments are replaced by just the three reviewed previews.
   clean.
   `tests/backend.test.js` runs for minutes; if killed by a timeout it leaves
   stub processes (`_refresh-watchdog`, `verify_layout` loops) with
-  `HOME=/tmp/monitor-switcher-test-*`. They use a stub `hyprctl`, not the live
+  `HOME=$TMPDIR/monitor-switcher-test-*`. They use a stub `hyprctl`, not the live
   compositor; kill them and remove those temp dirs.
+
+## 3.3.0 — Hardening release (October 23, 2026)
+
+- A full read-only code review of the plugin (five scoped passes over the Bash
+  backend, QML/UI, Night Light Python, docs/claims and tests) produced four P1
+  and a set of P2/P3 findings. The local findings report and raw pass output are
+  kept under `.review-artifacts/` and are not committed.
+- A scoped implementation team fixed the P1s and the selected P2s:
+  - **Transactions:** pre-existing `hyprctl configerrors` are baselined; a
+    rollback that cannot verify stops after three attempts in a `stalled` state
+    (state polls and the watchdog stop reloading; `revert <token>` resets and
+    retries); the Keep deadline now starts after reload/verify/wedge/bounce;
+    Keep finalizes before the best-effort recovery snapshot; state files are
+    schema-checked; writes reject empty input and are fsynced before rename;
+    `appliedExpected` is validated; the watchdog survives a malformed pending
+    file and does not leak lock descriptors.
+  - **Client refresh:** the post-verify bounce now runs one output at a time,
+    never disables the last usable display, falls back to a checked reload when
+    a re-enable fails, re-verifies after each bounce, and saves the recovery
+    snapshot only afterwards.
+  - **Identity and layout:** unique EDID identities are matched across
+    connectors; a replacement monitor on a known connector is re-keyed instead
+    of aborting; unmatched entries park as `PARKED-<old output>` with identity,
+    settings and off-state preserved (rebinding when the monitor returns);
+    `PARKED-*` names keep outputs unique. Scale/mode changes reflow neighbours
+    and pin all resolved boxes; rotation tries every touching edge that keeps
+    the desktop connected; relative `move` pins all boxes; `swap` resets to a
+    packed row. Config normalization rounds unclean scales and maps
+    non-advertised explicit modes to the nearest advertised rate or
+    `preferred` with a warning.
+  - **Panel:** recovery trials started in Arrange show Keep/Revert; the safe
+    Revert default is preserved on vertical navigation; only the open panel
+    polls and reads brightness; Night Light retries from any screen; popups can
+    close from their own chip; brightness reads are time-limited and IPC
+    brightness is validated; specific Night Light errors survive; migrate
+    refusals are surfaced and retried; the shortcut footer says "suggested".
+  - **Night Light:** an output disappearing mid-reconcile no longer kills the
+    service; gamma conflicts retry with backoff; preferences/config caps are
+    aligned and fresh "off" clicks no longer grow the file; Wayland send/parse
+    and stdin failure paths are hardened; the range is standardized to
+    2500–5000 K.
+  - **Docs:** README/CHANGELOG/UPSTREAM/HANDOFF were brought in line with the
+    final behavior, `__pycache__/` and `*.pyc` are ignored, and local paths were
+    removed from the public handoff.
+- Validation: `node --test --test-isolation=none tests/*.test.js` **165/165**
+  (130 backend + 23 model + 10 registry + 1 action + 1 qmllint gate), Python
+  **29/29**, offscreen qmltestrunner **16/16**, `omarchy plugin validate`
+  clean, `bash -n`/`git diff --check` clean. An independent verifier reviewed
+  the full diff and reran the suite: PASS.
+- Release notes: no new artwork or visual redesign; version 3.3.0.
+- Not addressed in this release (recorded for later): settings for outputs
+  absent at the last apply / hotplug re-apply, symlinked `$HOME`/`.config`,
+  panel action timeout vs backend worst case, extreme size-ratio gallery
+  layout, hover-scroll popup closing, rotation morph animation, some P3 edge
+  cases, and the historical RELEASE-NOTES headline.
