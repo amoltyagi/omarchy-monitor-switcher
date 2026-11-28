@@ -18,6 +18,8 @@
 #   monitor-switcher toggle <id>      Toggle monitor
 #   monitor-switcher enable <id>      Enable monitor
 #   monitor-switcher disable <id>     Disable monitor
+#   monitor-switcher only <id>...     Enable only these monitors, disable the rest
+#   monitor-switcher enable-all       Enable all connected monitors
 #   monitor-switcher move <id> <XxY>  Pin monitor to an explicit position
 #   monitor-switcher move <id> <left-of|right-of|above|below> <id2>
 #   monitor-switcher arrange <json>    Try [{output,x,y}, ...] positions for 20 seconds
@@ -193,7 +195,7 @@ lock_backend() { # [wait-seconds] — a bounded wait: a wedged lock holder (hung
   # O_RDWR does not block if a FIFO is swapped in; the descriptor check rejects it.
   exec {LOCK_FD}<>"$LOCK_FILE"
   [[ -f /proc/$$/fd/$LOCK_FD ]] || die "unsafe lock file"
-  if ! flock -w "${1:-25}" -x "$LOCK_FD"; then
+  if ! flock -w "${1:-30}" -x "$LOCK_FD"; then
     # Close the descriptor first: the watchdog retries a busy lock every second,
     # and every failed retry used to leak an open FD (A14).
     exec {LOCK_FD}>&-
@@ -331,8 +333,15 @@ restore_refresh() { # <token> [auto|manual] — Caller holds the lock. Keep the 
 bounded_hyprctl() (
   # Do not lend the lock to compositor clients. Kill the entire timeout process
   # group immediately on expiry, including children that ignore TERM or hold pipes.
+  # Modeset-capable calls (reload and hl.monitor power changes) wait on DRM and
+  # can take ~3.1s for one 4K panel or ~6-8s for multiple 4K/OLED panels at once;
+  # fast IPC reads (configerrors, focus) keep a tight 3s bound.
   exec {LOCK_FD}>&-
-  timeout -s KILL 3 bash -c '
+  local bound=3
+  if [[ ${1:-} == reload ]] || { [[ ${1:-} == eval ]] && [[ ${2:-} == *hl.monitor* ]]; }; then
+    bound=10
+  fi
+  timeout -s KILL "$bound" bash -c '
     reply=$(hyprctl "$@" 2>&1)
     status=$?
     printf "%s\n" "$reply"
@@ -1271,7 +1280,9 @@ end
 
 local layout_active = wanted_connected()
 
-if layout_active then$(sed 's/^hl\./  hl./' <<<"$2")
+if layout_active then
+  -- Keep Omarchy's display-panel persistence from overriding these rules on load.
+  omarchy_monitor_panel_settings = false$(sed 's/^hl\./  hl./' <<<"$2")
 end
 
 local function resync()
@@ -1548,13 +1559,12 @@ state_human() {
 }
 
 cmd_toggle() { # <id> <on|off|toggle>
-  [[ -s $CONFIG_FILE ]] || seed_config
-  local id="$1" action="$2" output
+  local id="$1" action="$2" lv output
+  [[ -n $id ]] || die "monitor id must not be empty (output name, alias or config number)"
+  lv=$(prepare)
   output=$(resolve "$id")
   [[ -n $output ]] || die "unknown monitor: $id (not an output, alias, or number in $CONFIG_FILE)"
 
-  local lv
-  lv=$(live)
   jq -e --arg o "$output" 'any(.[]; .name == $o)' <<<"$lv" > /dev/null \
     || die "$output is not connected"
 
@@ -1604,6 +1614,87 @@ cmd_toggle() { # <id> <on|off|toggle>
   else
     echo "$alias ($output) on"
   fi
+}
+
+# Switch to an exact set of enabled monitors in a single reload: enables the
+# requested outputs (if connected) and disables every other configured output.
+# Runs under the backend lock with full identity reconciliation, blackout
+# protection, returning-display slot placement, and rollback on failure.
+apply_scene() { # <live-json> <resolved-output>...
+  local lv=$1; shift
+  local output wanted='[]' cfg backup config_backup new_state connected_targets=0 viable_targets=0
+  for output in "$@"; do
+    wanted=$(jq -c --arg o "$output" '. + [$o] | unique' <<<"$wanted")
+  done
+
+  while read -r output; do
+    [[ -n $output ]] || continue
+    if jq -e --arg o "$output" 'any(.[]; .name == $o)' <<<"$lv" > /dev/null; then
+      connected_targets=$((connected_targets + 1))
+      # A target is viable if it is already usable OR currently disabled (about
+      # to be enabled and verified by apply). An enabled-but-modeless/asleep/
+      # mirrored target must not be left as the sole active screen.
+      if jq -e --arg o "$output" 'any(.[]; .name == $o and
+          (.disabled == true or (.width > 0 and .height > 0 and .dpmsStatus != false and (.mirrorOf // "none") == "none")))' <<<"$lv" > /dev/null; then
+        viable_targets=$((viable_targets + 1))
+      fi
+    fi
+  done < <(jq -r '.[]' <<<"$wanted")
+
+  [[ $connected_targets -gt 0 ]] || die "none of the requested monitors are connected"
+  [[ $viable_targets -gt 0 ]] || die "refusing to disable usable displays: requested display has no usable output"
+
+  backup=$(read_state)
+  config_backup=$(read_config)
+  new_state=$(jq --argjson cfg "$config_backup" --argjson want "$wanted" \
+    '.disabled = ([$cfg[].output | select(. as $o | ($want | index($o)) == null)] | unique)' <<<"$backup")
+  printf '%s\n' "$new_state" | write_file "$STATE_FILE"
+
+  if ! (
+    while read -r output; do
+      [[ -n $output ]] || continue
+      if jq -e --arg o "$output" 'any(.[]; .name == $o and .disabled == true)' <<<"$lv" > /dev/null; then
+        place_returning_display "$output" "$lv" || exit 1
+      fi
+    done < <(jq -r '.[]' <<<"$wanted")
+    apply
+  ); then
+    printf '%s\n' "$backup" | write_file "$STATE_FILE"
+    printf '%s\n' "$config_backup" | write_file "$CONFIG_FILE"
+    die "scene switch failed; state left unchanged"
+  fi
+
+  cfg=$(read_config)
+  local summary
+  summary=$(jq -r --argjson want "$wanted" --argjson lv "$lv" '
+    [.[] | .output as $o
+     | select((($want | index($o)) != null) and any($lv[]; .name == $o))
+     | "\(.alias // $o) (\($o))"] | join(", ")' <<<"$cfg")
+  echo "Active: $summary"
+}
+
+cmd_only() { # <id>...
+  (( $# >= 1 )) || die "only requires at least one monitor id"
+  local id lv output outputs=()
+  for id in "$@"; do
+    [[ -n $id ]] || die "monitor id must not be empty (output name, alias or config number)"
+  done
+  lv=$(prepare)
+  for id in "$@"; do
+    output=$(resolve "$id")
+    [[ -n $output ]] || die "unknown monitor: $id (not an output, alias, or number in $CONFIG_FILE)"
+    outputs+=("$output")
+  done
+  apply_scene "$lv" "${outputs[@]}"
+}
+
+cmd_enable_all() {
+  local lv cfg ids=()
+  lv=$(prepare)
+  cfg=$(read_config)
+  mapfile -t ids < <(jq -r '.[].output' <<<"$cfg")
+  (( ${#ids[@]} > 0 )) || die "no configured monitors"
+  apply_scene "$lv" "${ids[@]}"
 }
 
 # Shared preamble for the position-editing verbs: settle live state, adopt +
@@ -2051,9 +2142,11 @@ case "${1:-}" in
     if [[ "${2:-}" == "--json" ]]; then state_json; else state_human; fi
     ;;
   plan)    cmd_plan "${2:-}" ;;
-  toggle)  [[ $# -eq 2 ]] || usage; cmd_toggle "$2" toggle ;;
-  enable)  [[ $# -eq 2 ]] || usage; cmd_toggle "$2" on ;;
-  disable) [[ $# -eq 2 ]] || usage; cmd_toggle "$2" off ;;
+  toggle)     [[ $# -eq 2 ]] || usage; cmd_toggle "$2" toggle ;;
+  enable)     [[ $# -eq 2 ]] || usage; cmd_toggle "$2" on ;;
+  disable)    [[ $# -eq 2 ]] || usage; cmd_toggle "$2" off ;;
+  only)       [[ $# -ge 2 ]] || usage; shift; cmd_only "$@" ;;
+  enable-all) [[ $# -eq 1 ]] || usage; cmd_enable_all ;;
   move)    [[ $# -ge 3 && $# -le 4 ]] || usage; cmd_move "$2" "$3" "${4:-}" ;;
   arrange) [[ $# -eq 2 ]] || usage; cmd_arrange "$2" ;;
   swap)    [[ $# -eq 3 ]] || usage; cmd_swap "$2" "$3" ;;

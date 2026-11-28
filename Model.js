@@ -273,6 +273,14 @@ function galleryLayout(monitors, width, gap, minimumWidth, maximumHeight, footer
   return { boxes: boxes, height: Math.ceil(sizes.length / columns) * rowHeight }
 }
 
+// Calm, content-sized panel: one monitor reads best compact, two share a row,
+// three or more need the widest layout. Arranging always leaves room to drag.
+function panelWidth(monitorCount, arranging) {
+  var count = Number(monitorCount)
+  var width = !isFinite(count) || count <= 1 ? 460 : count === 2 ? 760 : 1040
+  return arranging ? Math.max(width, 680) : width
+}
+
 // Rotation. Hyprland/wl_output transforms 0–3 turn the desktop in 90° steps;
 // 4–7 add mirroring and are kept (never offered) by the panel.
 // ROTATION_90_TURNS names the physical direction a monitor is turned for
@@ -309,15 +317,114 @@ function rotationGlyphAngle(degrees) {
   return 0
 }
 
-function resolutionChoices(display) {
-  var groups = {}, currentRate = Number(display.refreshRate) || Number(String(display.mode || '').split('@')[1]) || 60
+// Short, stock-style tag for the sizes people know by name. Anything else
+// (ultrawides, odd modes) stays untagged instead of gaining a vague prefix;
+// a 3840×1600 ultrawide reads better without one.
+function resolutionLabel(width, height) {
+  var w = Number(width), h = Number(height)
+  if (!isFinite(w) || !isFinite(h)) return ''
+  if (h >= 4320) return '8K'
+  if (w >= 6000) return '6K'
+  if (w >= 5120 && h >= 2880) return '5K'
+  if (w >= 5120 && h >= 2160) return '5K2K'
+  if (w >= 3840 && h >= 2160) return '4K'
+  if (w === 2560 && h === 1440) return '1440p'
+  if (w === 1920 && h === 1080) return '1080p'
+  return ''
+}
+
+// One advertised mode per resolution: the one whose rate is closest to what the
+// monitor runs now, so re-applying a size keeps the panel in step with the rest
+// of the desktop. Largest area first.
+function advertisedSizes(display) {
+  var currentRate = Number(display.refreshRate) || Number(String(display.mode || '').split('@')[1]) || 60
+  var groups = {}
   ;(display.availableModes || []).forEach(function(m) {
     var key = m.width + 'x' + m.height
     if (!groups[key] || Math.abs(m.rate - currentRate) < Math.abs(groups[key].rate - currentRate)) groups[key] = m
   })
   return Object.keys(groups).map(function(key) { return groups[key] })
     .sort(function(a, b) { return b.width * b.height - a.width * a.height || b.width - a.width })
-    .map(function(m) { return { label: m.width + ' × ' + m.height, value: m.mode } })
+}
+
+// Best practice: only offer sizes the panel shows undistorted. Stretched and
+// legacy sub-1080p modes are advertised timings, not resolutions a person
+// wants, so they are hidden unless the panel is running one right now.
+function resolutionChoices(display) {
+  var d = display || {}
+  var sizes = advertisedSizes(d)
+  var current = displayDimensions(d)
+  var currentSize = null
+  sizes.forEach(function(m) {
+    if (!currentSize && m.width === current.width && m.height === current.height) currentSize = m
+  })
+  var native = sizes.length ? sizes[0] : null
+  var nativeAspect = native ? Number(native.width) / Number(native.height) : 16 / 9
+  function undistorted(m) {
+    return Number(m.height) >= 1080
+      && Math.abs(Number(m.width) / Number(m.height) - nativeAspect) <= 0.01
+  }
+
+  var filtered = sizes.filter(undistorted)
+  // A <1080p or all-stretched panel has nothing to filter down to: fall back to
+  // everything it advertises so the current mode is still reachable.
+  var chosen = (filtered.length ? filtered : sizes).slice(0, 5)
+  // The running size always stays selectable, even when it is non-native.
+  if (currentSize && chosen.indexOf(currentSize) < 0) chosen.push(currentSize)
+  chosen.sort(function(a, b) { return b.width * b.height - a.width * a.height || b.width - a.width })
+  while (chosen.length > 5) {
+    var drop = chosen.length - 1
+    if (chosen[drop] === currentSize && drop > 0) drop--
+    chosen.splice(drop, 1)
+  }
+  return chosen.map(function(m) {
+    var tag = resolutionLabel(m.width, m.height)
+    return { label: (tag ? tag + ' · ' : '') + m.width + '×' + m.height,
+      value: m.mode, width: m.width, height: m.height }
+  })
+}
+
+// The rates the panel actually offers, collapsed to the whole-Hz steps people
+// choose between: near-duplicate timings for one refresh (59.94 and 60.00)
+// become a single entry, and cinema rates below 60 Hz disappear when the panel
+// can do better. The exact running mode always survives so the current choice
+// is never hidden and re-applying it stays a no-op.
+function refreshChoices(display) {
+  var d = display || {}
+  var size = displayDimensions(d)
+  var modes = (d.availableModes || []).filter(function(m) {
+    return m.width === size.width && m.height === size.height
+  })
+  var currentIndex = matchingRefreshIndex(modes, d.refreshRate)
+  var buckets = {}, bucketOrder = []
+  modes.forEach(function(m, index) {
+    var rate = Number(m.rate)
+    if (!isFinite(rate) || rate <= 0) return
+    var key = String(Math.round(rate))
+    if (!buckets[key]) { buckets[key] = { best: index, indices: [] }; bucketOrder.push(key) }
+    if (rate > Number(modes[buckets[key].best].rate)) buckets[key].best = index
+    buckets[key].indices.push(index)
+  })
+
+  var kept = []
+  bucketOrder.forEach(function(key) {
+    var bucket = buckets[key]
+    var bestRate = Number(modes[bucket.best].rate)
+    bucket.indices.forEach(function(index) {
+      if (Number(modes[index].rate) === bestRate) kept.push(index)
+    })
+    if (currentIndex >= 0 && bucket.indices.indexOf(currentIndex) >= 0 && kept.indexOf(currentIndex) < 0)
+      kept.push(currentIndex)
+  })
+
+  var hasFullSpeed = modes.some(function(m) { return Number(m.rate) >= 59.5 })
+  kept = kept.filter(function(index) {
+    return index === currentIndex || !hasFullSpeed || Number(modes[index].rate) >= 59.5
+  })
+  return kept.sort(function(a, b) { return Number(modes[a].rate) - Number(modes[b].rate) })
+    .map(function(index) {
+      return { label: formatRefreshRate(modes[index].rate) + ' Hz', value: modes[index].mode }
+    })
 }
 
 function cardChoices(display, field) {
@@ -331,10 +438,7 @@ function cardChoices(display, field) {
   ]
   if (field === 'rotation') return rotationChoices()
   if (field === 'mode') return resolutionChoices(display)
-  if (field === 'refresh') return (display.availableModes || [])
-    .filter(function(m) { return m.width === size.width && m.height === size.height })
-    .sort(function(a, b) { return a.rate - b.rate })
-    .map(function(m) { return { label: formatRefreshRate(m.rate) + ' Hz', value: m.mode } })
+  if (field === 'refresh') return refreshChoices(display)
   if (field === 'scale') return scaleStops(['1', '1.25', '1.5', '1.6', '2', '3', '4'],
     display.scale || display.configuredScale, size.width, size.height)
     .map(function(s) {
@@ -502,13 +606,16 @@ if (typeof module !== "undefined") {
     displayDimensions: displayDimensions,
     physicalSize: physicalSize,
     galleryLayout: galleryLayout,
+    panelWidth: panelWidth,
     PORTRAIT_MINIMUM_FRACTION: PORTRAIT_MINIMUM_FRACTION,
     ROTATION_90_TURNS: ROTATION_90_TURNS,
     rotationDegrees: rotationDegrees,
     rotationLabel: rotationLabel,
     rotationChoices: rotationChoices,
     rotationGlyphAngle: rotationGlyphAngle,
+    resolutionLabel: resolutionLabel,
     resolutionChoices: resolutionChoices,
+    refreshChoices: refreshChoices,
     cardChoices: cardChoices,
     settingIsCurrent: settingIsCurrent,
     actionFeedback: actionFeedback,

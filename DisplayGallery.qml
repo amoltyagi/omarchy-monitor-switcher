@@ -53,13 +53,19 @@ Item {
     if (!m || busy || stale || !m.enabled || (field === "scale" && !m.usable)) return
     if (field === "nightlight" && !(m.nightLight && m.nightLight.available && m.usable)) return
     if (field === "rotation" && !m.usable) return
+    // A live display that offers one resolution or one refresh rate has nothing
+    // to choose; its chip is informational. A display with no live mode keeps
+    // the editor, so its one known mode can restore it.
+    if ((field === "mode" || field === "refresh") && m.usable
+        && Model.cardChoices(m, field).length <= 1) return
     editorOutput = m.output
     editorField = field
     var size = Model.displayDimensions(m)
     var match = choices.findIndex(function(choice) {
       if (field === "nightlight" || field === "rotation") return Model.settingIsCurrent(m, field, choice.value)
       if (field === "scale") return Math.abs(Number(choice.value) - Number(m.scale || m.configuredScale)) < 0.0001
-      if (field === "mode") return choice.label === size.width + " × " + size.height
+      if (field === "mode") return Number(choice.width) === Number(size.width)
+        && Number(choice.height) === Number(size.height)
       return Math.round(Number(choice.value.split("@")[1]) * 100) === Math.round(Number(m.refreshRate) * 100)
     })
     editorIndex = Math.max(0, match)
@@ -122,6 +128,13 @@ Item {
       Timer { id: morph; interval: 420 }
       readonly property bool confirming: gallery.pending !== null && gallery.pending.output === modelData.output
       readonly property bool canToggle: !gallery.busy && !gallery.stale && (!modelData.usable || gallery.enabledCount > 1)
+      // One resolution or one refresh rate is a fact, not a menu: that chip
+      // reads as calm information instead of opening a one-item dropdown. A
+      // display with no live mode keeps both live, so a known mode can restore it.
+      readonly property int modeChoiceCount: Model.cardChoices(modelData, "mode").length
+      readonly property int refreshChoiceCount: Model.cardChoices(modelData, "refresh").length
+      readonly property bool modeSelectable: modeChoiceCount > 1 || !modelData.usable
+      readonly property bool refreshSelectable: refreshChoiceCount > 1 || !modelData.usable
       x: Style.space(12) + (box.slotX === undefined ? box.x : box.slotX)
       y: Style.space(14) + box.y
       width: box.slotWidth === undefined ? box.width : box.slotWidth
@@ -273,8 +286,10 @@ Item {
                 fontFamily: gallery.fontFamily
                 fontSize: Style.font.caption
                 foreground: gallery.foreground
-                enabled: !gallery.busy && !gallery.stale && card.modelData.enabled
-                tooltipText: card.dimensions.live ? "Output pixels. Click to change resolution (M)." : "Saved resolution; no live mode. Click to restore a supported mode."
+                enabled: card.modeSelectable && !gallery.busy && !gallery.stale && card.modelData.enabled
+                tooltipText: !card.modeSelectable ? "This display offers a single resolution."
+                  : card.dimensions.live ? "Output pixels. Click to change resolution (M)."
+                  : "Saved resolution; no live mode. Click to restore a supported mode."
                 onClicked: gallery.openEditor(card.index, "mode")
               }
             }
@@ -295,8 +310,8 @@ Item {
                 text: Model.formatRefreshRate(card.modelData.enabled ? card.modelData.refreshRate : Number(String(card.modelData.mode).split("@")[1])) + " Hz"
                 fontFamily: gallery.fontFamily
                 foreground: gallery.foreground
-                enabled: !gallery.busy && !gallery.stale && card.modelData.enabled
-                tooltipText: "Change refresh rate (R)"
+                enabled: card.refreshSelectable && !gallery.busy && !gallery.stale && card.modelData.enabled
+                tooltipText: card.refreshSelectable ? "Change refresh rate (R)" : "This display offers a single refresh rate."
                 onClicked: gallery.openEditor(card.index, "refresh")
               }
               SettingChip {

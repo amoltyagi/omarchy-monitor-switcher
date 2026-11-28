@@ -11,7 +11,7 @@ position edits apply immediately.
 *Formerly **Monitor Switcher**. Same plugin ID (`case.monitor-switcher`),
 commands, settings and shortcuts, so updating is seamless.*
 
-**[Install](#install)** · **[Rotate a display](#rotate-a-display)** · [Use the panel](#use-the-panel) · [Keyboard](#keyboard-controls) · [Command line](#command-line) · [What's new in 3.3](RELEASE-NOTES.md)
+**[Install](#install)** · **[Rotate a display](#rotate-a-display)** · [Use the panel](#use-the-panel) · [Keyboard](#keyboard-controls) · [Command line](#command-line) · [What's new in 3.3.1](RELEASE-NOTES.md)
 
 <a href="preview.png"><img src="preview.png" alt="Monitor Desk open on an Omarchy desktop: MSI and LG in landscape, the Acer in portrait, with resolution, refresh rate, scale, rotation, power, Night Light, brightness and text size." width="1000"></a>
 
@@ -94,6 +94,7 @@ Click the monitor icon in the bar to open the panel.
 | Night Light | Open a menu anchored to its toggle (above when space is tight); choose Off or 2500–5000 K while monitor details remain visible |
 | Restore working layout… | Under More shortcuts; preview the last verified layout for this connected monitor combination |
 | Brightness | Adjust the focused monitor when brightness control is available |
+| Bar icon wheel | Scroll the monitor icon to adjust the focused monitor's brightness, confirmed by Omarchy's native OSD |
 | Text size | Adjust shell/GTK text size through Omarchy's text-size command |
 | More shortcuts | Expand optional keyboard guidance and the suggested toggle shortcut; `?` also toggles it |
 | Wheel/touchpad scroll | Scroll the panel without changing values |
@@ -101,6 +102,13 @@ Click the monitor icon in the bar to open the panel.
 The gallery fits the host screen in logical coordinates and wraps to fewer columns
 when its controls would otherwise be crowded. Subtle casing and screen gradients
 provide depth while preserving readable labels and focus borders.
+
+The panel adapts to the desk it describes: `460` px for a single display, `760` px
+for two, and `1040` px for three or more, with extra room while arranging.
+Resolution choices focus on native-aspect modes of at least 1080p (up to five,
+labelled `4K`, `1440p` or `1080p`), and refresh choices collapse fractional and
+sub-60 Hz near-duplicates. When a display offers only one resolution or refresh
+rate, its chip is a calm informational pill rather than a one-item menu.
 
 When a disabled monitor returns to an occupied saved position in a horizontal
 row, the switcher reopens its slot and shifts monitors to its right. For example,
@@ -144,13 +152,16 @@ timeout or an already-finished preview is not shown as a red error.
 | `o` | Open rotation for the selected display |
 | `p` | Toggle the selected display |
 | `a` | Open/close Arrange |
+| `Ctrl + h/j/k/l` (`Ctrl + Arrows`) | Move the highlighted display in the spatial layout; from the gallery, opens Arrange with that display selected |
 | `?` | Expand/collapse More shortcuts |
 | Escape | Close the picker, return from Arrange, then close the panel |
 | Tab/Shift+Tab | Move between shell panels |
 
 In Arrange, arrows place the selected display relative to the reference display;
-`n` selects the next display and Enter applies the preview. All monitor numbers
-match config order, regardless of their current physical position.
+`n` selects the next display and Enter applies the preview. `Ctrl + h/j/k/l` (or
+`Ctrl + Arrows`) arranges inline: from the gallery it opens the layout editor
+with the highlighted display selected, then moves it in one chord. All monitor
+numbers match config order, regardless of their current physical position.
 
 ### Open the panel from anywhere
 
@@ -179,17 +190,31 @@ To toggle displays without opening the panel, add bindings to
 Nothing is bound by default: the panel lists `SUPER + SHIFT + CTRL + 1…N` only as
 a suggested convention, so add whichever bindings you want.
 
+Use `bin/monitor-keybind` as the recommended target for these bindings. It wraps
+the same verbs, debounces repeated presses with a non-blocking `flock` (so a
+double-tap during a slow modeset cannot queue a reversal), and reports progress
+and the result through `omarchy-notification-send`. `bin/monitor-switcher` remains
+available for scripts that want the backend's direct output.
+
 ```lua
 o.bind("SUPER + SHIFT + CTRL + 1", "Toggle display 1",
-  os.getenv("HOME") .. "/.config/omarchy/plugins/case.monitor-switcher/bin/monitor-switcher toggle 1")
+  os.getenv("HOME") .. "/.config/omarchy/plugins/case.monitor-switcher/bin/monitor-keybind toggle 1")
 o.bind("SUPER + SHIFT + CTRL + 2", "Toggle display 2",
-  os.getenv("HOME") .. "/.config/omarchy/plugins/case.monitor-switcher/bin/monitor-switcher toggle 2")
+  os.getenv("HOME") .. "/.config/omarchy/plugins/case.monitor-switcher/bin/monitor-keybind toggle 2")
 o.bind("SUPER + SHIFT + CTRL + 3", "Toggle display 3",
-  os.getenv("HOME") .. "/.config/omarchy/plugins/case.monitor-switcher/bin/monitor-switcher toggle 3")
+  os.getenv("HOME") .. "/.config/omarchy/plugins/case.monitor-switcher/bin/monitor-keybind toggle 3")
+
+-- Scenes: one display only, or every connected display, in a single reload.
+o.bind("SUPER + SHIFT + CTRL + 0", "Only display 1",
+  os.getenv("HOME") .. "/.config/omarchy/plugins/case.monitor-switcher/bin/monitor-keybind only 1")
+o.bind("SUPER + SHIFT + CTRL + 9", "Enable all displays",
+  os.getenv("HOME") .. "/.config/omarchy/plugins/case.monitor-switcher/bin/monitor-keybind enable-all")
 ```
 
-Descriptions also appear in Omarchy's `SUPER+K` keybindings sheet. Adjust the
-plugin path if you installed it under a different ID.
+`only` accepts one or more ids, so `only MSI LG` keeps exactly those two displays
+active. Both scene verbs apply immediately under the backend lock. Descriptions
+also appear in Omarchy's `SUPER+K` keybindings sheet; adjust the plugin path if
+you installed it under a different ID.
 
 ## Command line
 
@@ -212,6 +237,8 @@ monitor-switcher state --json            # metadata, modes and pending trial
 monitor-switcher toggle 1
 monitor-switcher enable MSI
 monitor-switcher disable DP-2
+monitor-switcher only MSI LG              # enable only these; disable the rest
+monitor-switcher enable-all               # enable every connected monitor
 monitor-switcher scale MSI 1.875          # round to a Hyprland-compatible scale
 monitor-switcher scale-trial MSI 1.875    # same setting with Keep/Revert
 monitor-switcher focus LG                # focus without changing monitor power
@@ -232,7 +259,7 @@ be verified.
 | Commands | Confirmation |
 |---|---|
 | `refresh`, `mode`, `scale-trial`, `rotate`, `arrange`, `recover` | 20-second Keep/Revert trial; prints a token |
-| `toggle`, `enable`, `disable`, `move`, `swap`, `pack`, `scale`, `apply`, `focus`, `migrate` | Applies immediately (no token) |
+| `toggle`, `enable`, `disable`, `only`, `enable-all`, `move`, `swap`, `pack`, `scale`, `apply`, `focus`, `migrate` | Applies immediately (no token) |
 
 Refresh requests must match an advertised rate, e.g. `74.98` rather than `75`
 when the monitor advertises `74.98`. Only connected, active monitors can start
@@ -475,7 +502,7 @@ Never modify packaged Omarchy files.
 ```bash
 node --test --test-isolation=none tests/*.test.js
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_*.py'
-for f in bin/monitor-switcher bin/monitor-action; do bash -n "$f"; done
+for f in bin/monitor-switcher bin/monitor-action bin/monitor-keybind; do bash -n "$f"; done
 QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software QT_QPA_PLATFORMTHEME= \
   /usr/lib/qt6/bin/qmltestrunner -input tests/ui -import tests/ui/imports
 ```

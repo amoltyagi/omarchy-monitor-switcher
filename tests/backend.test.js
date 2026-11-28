@@ -56,6 +56,11 @@ if (args === 'monitors all -j') {
     console.error('stub reload failure'); process.exit(1);
   }
   if (changing && control.failure === 'rejection') { console.log('error: unsupported mode'); process.exit(0); }
+  // Optional slow-DRM simulation: a >3s modeset must still be allowed to finish
+  // under the backend's 10s modeset bound instead of being killed and rolled back.
+  if (control.reloadDelayMs) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(control.reloadDelayMs));
+  }
   const live = JSON.parse(fs.readFileSync(layout === null && control.failure !== 'verify' ? path.join(home, 'base-live.json') : liveFile, 'utf8'));
   for (const line of text.split('\\n')) {
     const name = line.match(/output = "([A-Za-z0-9_.-]+)"/);
@@ -536,7 +541,9 @@ for (const failure of ['hang-reload', 'orphan-reload']) {
     assert.equal(JSON.parse(state.stdout).refreshPending, null);
     assert.equal(await readFile(f.generated, 'utf8'), f.originalLua);
     assert.equal((await readFile(path.join(f.home, 'calls'), 'utf8')).split('\n').filter(call => call === 'reload').length, 2);
-    assert.ok(Date.now() - begin < 8000, 'a reload or inherited pipe/lock must not hang');
+    // Two 10s modeset timeouts (the failed apply reload and its rollback reload)
+    // are the expected bound now that reloads allow slow 4K DRM modesets.
+    assert.ok(Date.now() - begin < 25000, 'a reload or inherited pipe/lock must not hang');
     for (const pid of [...firstPids, ...await f.json(pidsFile)]) {
       await waitFor(async () => {
         const stat = await readFile(`/proc/${pid}/stat`, 'utf8').catch(() => null);
@@ -1619,7 +1626,8 @@ test('usage prints only the usage block, with the current verbs and files', asyn
   assert.equal(result.code, 1);
   const lines = result.stdout.split('\n').filter(line => line.trim());
   assert.ok(lines.length > 20 && lines.length < 45, `usage block has ${lines.length} lines`);
-  for (const expected of ['state [--json]', 'plan [--json]', 'toggle <id>', 'scale-trial',
+  for (const expected of ['state [--json]', 'plan [--json]', 'toggle <id>', 'only <id>...',
+    'enable-all', 'scale-trial',
     'rotate <id> <0|90|180|270|next|prev|t0–t7>', 'confirm <token>', 'revert <token>',
     'apply', 'recover', 'migrate', 'config order', 'night-light.json',
     'working-layouts.json', 'refresh-pending.json']) {
@@ -2093,4 +2101,141 @@ test('reconciled configs always have unique output names', async t => {
     const outputs = JSON.parse(result.stdout).monitors.map(m => m.output);
     assert.equal(new Set(outputs).size, outputs.length, `duplicate outputs: ${outputs.join(', ')}`);
   }
+});
+
+async function reloadCount(home) {
+  const calls = await readFile(path.join(home, 'calls'), 'utf8').catch(() => '');
+  return calls.split('\n').filter(call => call === 'reload').length;
+}
+
+test('a slow 3600ms DRM modeset reload succeeds instead of timing out and rolling back', async t => {
+  const f = await fixture(t, { control: { reloadDelayMs: 3600 } });
+  const begin = Date.now();
+  const result = await f.run('apply');
+  assert.equal(result.code, 0, result.stderr);
+  // The reload genuinely held past the old 3s fast-IPC bound.
+  assert.ok(Date.now() - begin >= 3500, 'the stub did not exercise a >3s modeset');
+  assert.doesNotMatch(result.stderr, /reload failed or timed out|previous generated layout restored/);
+  const lua = await readFile(f.generated, 'utf8');
+  assert.notEqual(lua, f.originalLua, 'the slow reload must not have rolled the layout back');
+  assert.match(lua, /output = "DP-1", mode = "3840x2160@60\.00"/);
+  assert.match(lua, /output = "DP-2", mode = "1920x1080@60"/);
+});
+
+test('guarded layout emits the panel-persistence opt-out strictly inside if layout_active then ... end', async t => {
+  const f = await fixture(t);
+  await f.ok('apply');
+  const lua = await readFile(f.generated, 'utf8');
+  assert.equal((lua.match(/omarchy_monitor_panel_settings/g) || []).length, 1);
+  const start = lua.indexOf('if layout_active then');
+  const end = lua.indexOf('\nend\n', start);
+  assert.ok(start >= 0 && end > start, 'the layout guard block must exist');
+  const body = lua.slice(start, end);
+  assert.match(body, /^  omarchy_monitor_panel_settings = false$/m);
+  assert.doesNotMatch(lua.slice(0, start), /omarchy_monitor_panel_settings/);
+  assert.doesNotMatch(lua.slice(end), /omarchy_monitor_panel_settings/);
+  // The opt-out shares the guard with every hl.monitor rule.
+  assert.equal((lua.match(/hl\.monitor\(/g) || []).length, (body.match(/hl\.monitor\(/g) || []).length);
+});
+
+test('toggle <alias> reconciles a renumbered connector by EDID identity before resolving', async t => {
+  const identity = { make: 'Side', model: 'S27', serial: 'SIDE0001' };
+  const monitors = [
+    { output: 'DP-1', alias: 'Main', mode: 'preferred', mode_w: 3840, mode_h: 2160,
+      scale: 1.5, transform: 1, position: '-1440x100' },
+    { output: 'DP-2', alias: 'Side', mode: '1920x1080@60', scale: 1, transform: 0,
+      position: '0x0', identity },
+  ];
+  const live = [
+    { name: 'DP-1', width: 3840, height: 2160, scale: 1.5, transform: 1, x: -1440, y: 100,
+      refreshRate: 60, disabled: false, availableModes: advertised },
+    { name: 'HDMI-A-1', width: 1920, height: 1080, scale: 1, transform: 0, x: 0, y: 0,
+      refreshRate: 60, disabled: false, availableModes: ['1920x1080@60.00Hz'], ...identity },
+  ];
+  const f = await fixture(t, { monitors, live });
+  // Side's saved connector DP-2 is gone; its monitor now answers on HDMI-A-1.
+  const result = await f.ok('toggle', 'Side');
+  assert.match(result.stdout, /Side \(HDMI-A-1\) off/);
+  assert.deepEqual((await f.json(path.join(f.stateDir, 'state.json'))).disabled, ['HDMI-A-1']);
+  const liveNow = await f.json(path.join(f.home, 'live.json'));
+  assert.equal(liveNow.find(m => m.name === 'HDMI-A-1').disabled, true);
+  // Reconciled before resolve: no retry and exactly one reload.
+  assert.equal(await reloadCount(f.home), 1);
+});
+
+test('only enables one monitor in one reload and enable-all restores the others in one reload', async t => {
+  const f = await fixture(t);
+  const stateFile = path.join(f.stateDir, 'state.json');
+  const only = await f.ok('only', 'DP-1');
+  assert.match(only.stdout, /^Active: Main \(DP-1\)$/m);
+  assert.deepEqual((await f.json(stateFile)).disabled, ['DP-2']);
+  assert.equal((await f.json(path.join(f.home, 'live.json')))[1].disabled, true);
+  let lua = await readFile(f.generated, 'utf8');
+  assert.match(lua, /output = "DP-2", disabled = true/);
+  assert.doesNotMatch(lua, /output = "DP-2", mode =/);
+  assert.equal(await reloadCount(f.home), 1, 'only must switch the scene in a single reload');
+
+  const before = await reloadCount(f.home);
+  const all = await f.ok('enable-all');
+  assert.match(all.stdout, /Active: Main \(DP-1\), Side \(DP-2\)/);
+  assert.deepEqual((await f.json(stateFile)).disabled, []);
+  const liveNow = await f.json(path.join(f.home, 'live.json'));
+  assert.equal(liveNow[1].disabled, false);
+  assert.equal(liveNow[1].width, 1920);
+  lua = await readFile(f.generated, 'utf8');
+  assert.doesNotMatch(lua, /output = "DP-2", disabled = true/);
+  assert.match(lua, /output = "DP-2", mode = "1920x1080@60"/);
+  assert.equal(await reloadCount(f.home) - before, 1, 'enable-all must switch the scene in a single reload');
+});
+
+test('only refuses a selection with no connected display without changing state.json', async t => {
+  const f = await fixture(t);
+  const stateFile = path.join(f.stateDir, 'state.json');
+  // DP-2 stays configured but is physically absent.
+  await writeFile(path.join(f.home, 'live.json'),
+    JSON.stringify(f.live.filter(m => m.name !== 'DP-2')));
+  const before = await readFile(stateFile, 'utf8');
+  const result = await f.run('only', 'DP-2');
+  assert.notEqual(result.code, 0);
+  assert.match(result.stderr, /none of the requested monitors are connected/);
+  assert.equal(await readFile(stateFile, 'utf8'), before);
+  assert.equal(await reloadCount(f.home), 0);
+});
+
+test('only refuses a sole requested display that is enabled but modeless without changing state.json', async t => {
+  const f = await fixture(t);
+  const stateFile = path.join(f.stateDir, 'state.json');
+  f.live[1].disabled = false;
+  f.live[1].width = f.live[1].height = 0;
+  await writeFile(path.join(f.home, 'live.json'), JSON.stringify(f.live));
+  const before = await readFile(stateFile, 'utf8');
+  const result = await f.run('only', 'DP-2');
+  assert.notEqual(result.code, 0);
+  assert.match(result.stderr, /requested display has no usable output/);
+  assert.equal(await readFile(stateFile, 'utf8'), before);
+  assert.equal(await reloadCount(f.home), 0);
+});
+
+test('only rolls back state.json and config.json when its apply fails', async t => {
+  const f = await fixture(t, { control: { failure: 'reload', failGenerated: true } });
+  const result = await f.run('only', 'DP-1');
+  assert.notEqual(result.code, 0);
+  assert.match(result.stderr, /scene switch failed; state left unchanged/);
+  assert.deepEqual((await f.json(path.join(f.stateDir, 'state.json'))), { disabled: [] });
+  assert.deepEqual(await f.json(f.config), f.monitors);
+  assert.equal(await readFile(f.generated, 'utf8'), f.originalLua);
+  await f.noPending();
+});
+
+test('only and enable-all refuse with exit code 75 while a refresh trial is pending', async t => {
+  const f = await fixture(t);
+  await f.ok('refresh', 'DP-1', '240');
+  const token = (await f.json(f.pending)).token;
+  for (const args of [['only', 'DP-1'], ['enable-all']]) {
+    const result = await f.run(...args);
+    assert.equal(result.code, 75, `${args[0]} must refuse a pending trial`);
+    assert.match(result.stderr, /display change pending/);
+  }
+  await f.ok('revert', token);
+  await f.unchanged();
 });

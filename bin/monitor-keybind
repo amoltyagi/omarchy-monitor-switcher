@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Keybind wrapper for monitor-switcher:
+# - Non-blocking flock debounce so pressing a toggle twice during a 3-20s DRM
+#   modeset does not queue a second run that immediately reverses the switch.
+# - Immediate transient progress toast via omarchy-notification-send, replaced
+#   in place with the result (transient on success, persistent on failure).
+set -u
+
+backend=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/monitor-switcher
+lock_dir="${XDG_RUNTIME_DIR:-/tmp}"
+lock_file="$lock_dir/monitor-switcher-keybind.lock"
+
+notify() {
+  command -v omarchy-notification-send >/dev/null 2>&1 || return 0
+  omarchy-notification-send "$@" 2>/dev/null || true
+}
+
+progress_text() {
+  case "${1:-}" in
+    toggle)     printf 'Switching %s…' "${2:-display}" ;;
+    enable)     printf 'Enabling %s…' "${2:-display}" ;;
+    disable)    printf 'Disabling %s…' "${2:-display}" ;;
+    only)       shift; printf 'Switching to %s only…' "$*" ;;
+    enable-all) printf 'Enabling all displays…' ;;
+    *)          printf 'Applying display change…' ;;
+  esac
+}
+
+if (( $# < 1 )); then
+  echo "Usage: $(basename "$0") <monitor-switcher args...>" >&2
+  exit 1
+fi
+
+{ exec 9>"$lock_file"; } 2>/dev/null || true
+if ! flock -n 9 2>/dev/null; then
+  notify --transient -g 󰍹 -u low "Display" "Switch already in progress…"
+  exit 0
+fi
+
+nid=$(notify -p --transient -g 󰍹 -u low "Display" "$(progress_text "$@")")
+[[ $nid =~ ^[0-9]+$ ]] || nid=0
+
+out_file=$(mktemp "${TMPDIR:-/tmp}/monitor-keybind-out.XXXXXX") || exit 1
+err_file=$(mktemp "${TMPDIR:-/tmp}/monitor-keybind-err.XXXXXX") || { rm -f -- "$out_file"; exit 1; }
+trap 'rm -f -- "$out_file" "$err_file"' EXIT
+
+# Do not lend the keybind lock FD to the backend or any background watchdog.
+"$backend" "$@" 9>&- >"$out_file" 2>"$err_file"
+status=$?
+
+if (( status == 0 )); then
+  msg=$(head -n 1 "$out_file" | tr -d '\r')
+  [[ -n $msg ]] || msg="Display updated"
+  notify -r "$nid" --transient -g 󰍹 -u low "Display" "$msg"
+  cat -- "$out_file"
+else
+  # Prefer the root cause line (first non-empty stderr line, stripped of prefix).
+  err=$(awk 'NF { sub(/^monitor-switcher: /, ""); print; exit }' "$err_file")
+  [[ -n $err ]] || err="Command exited with status $status"
+  notify -r "$nid" -g 󰍹 -u normal "Display switch failed" "$err"
+  cat -- "$err_file" >&2
+fi
+
+exit "$status"

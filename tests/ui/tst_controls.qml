@@ -320,5 +320,58 @@ Item {
       compare(gallery.editorOutput, "", "an outside press dismisses the popup")
       compare(rotate.popup.visible, false)
     }
+
+    function test_single_choice_chips_are_informational() {
+      arrangement.visible = false
+      gallery.visible = true
+      wait(100)
+      // DP-1 advertises exactly one resolution and one refresh rate: both are
+      // facts to read, so neither chip pretends to be a menu.
+      var resolution = findChild(gallery, "resolution-DP-1")
+      var refresh = findChild(gallery, "refresh-DP-1")
+      verify(resolution !== null)
+      verify(refresh !== null)
+      compare(resolution.enabled, false)
+      compare(refresh.enabled, false)
+      mouseClick(resolution, resolution.width / 2, resolution.height / 2)
+      compare(gallery.editorOutput, "", "a single resolution must not open a one-item menu")
+      gallery.openEditor(0, "mode")
+      compare(gallery.editorOutput, "")
+      gallery.openEditor(0, "refresh")
+      compare(gallery.editorOutput, "")
+      // A display with no live mode keeps its editor, so its known mode can
+      // still restore it.
+      gallery.monitors = [fixture[0], Object.assign({}, fixture[1], {usable: false, availableModes: [
+        {width: 2560, height: 1440, rate: 60, mode: "2560x1440@60.00"}
+      ]})]
+      wait(50)
+      gallery.openEditor(1, "mode")
+      compare(gallery.editorOutput, "DP-2", "an unusable display keeps its restore editor")
+      gallery.closeEditor()
+      // DP-2 really does offer 60 and 120 Hz, so that chip stays a real choice.
+      gallery.monitors = fixture
+      wait(50)
+      compare(findChild(gallery, "refresh-DP-2").enabled, true)
+    }
+
+    function test_resolution_editor_marks_the_running_mode_by_size() {
+      arrangement.visible = false
+      gallery.visible = true
+      gallery.monitors = [fixture[0], Object.assign({}, fixture[1], {availableModes: [
+        {width: 3840, height: 2160, rate: 60, mode: "3840x2160@60.00"},
+        {width: 2560, height: 1440, rate: 120, mode: "2560x1440@120.00"}
+      ]})]
+      wait(100)
+      compare(findChild(gallery, "resolution-DP-2").enabled, true, "two resolutions are a real choice")
+      gallery.openEditor(1, "mode")
+      compare(gallery.editorOutput, "DP-2")
+      compare(gallery.editorField, "mode")
+      compare(gallery.choices.length, 2)
+      compare(gallery.choices[1].width, 2560)
+      // The labels carry a resolution tag ("1440p · 2560×1440"), so the running
+      // mode is matched on its size, not on its label text.
+      compare(gallery.editorInitialIndex, 1, "the running 2560 × 1440 mode is marked")
+      gallery.closeEditor()
+    }
   }
 }

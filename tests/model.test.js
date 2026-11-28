@@ -307,3 +307,158 @@ test('Night Light failures keep their specific reason instead of the generic mes
   assert.equal(Model.nightLightFailureMessage('   ', 'fallback'), 'fallback')
   assert.equal(Model.nightLightFailureMessage('', ''), '')
 })
+
+// ---------------------------------------------------------------------------
+// Omarchy stock-monitor best practices: compact tags, quiet lists, calm width.
+// ---------------------------------------------------------------------------
+
+function mode(width, height, rate) {
+  return { width: width, height: height, rate: rate, mode: width + 'x' + height + '@' + rate.toFixed(2) }
+}
+
+test('resolution tags name only sizes people recognise, leaving ultrawides clean', () => {
+  assert.equal(Model.resolutionLabel(7680, 4320), '8K')
+  assert.equal(Model.resolutionLabel(10240, 4320), '8K')
+  assert.equal(Model.resolutionLabel(6016, 3384), '6K')
+  assert.equal(Model.resolutionLabel(5120, 2880), '5K')
+  assert.equal(Model.resolutionLabel(5120, 2160), '5K2K')
+  assert.equal(Model.resolutionLabel(3840, 2160), '4K')
+  assert.equal(Model.resolutionLabel(4096, 2160), '4K')
+  assert.equal(Model.resolutionLabel(2560, 1440), '1440p')
+  assert.equal(Model.resolutionLabel(1920, 1080), '1080p')
+  // No redundant or vague prefix where the size already speaks for itself.
+  for (const [w, h] of [[3840, 1600], [3440, 1440], [2560, 1080], [1920, 1200],
+    [1600, 900], [1280, 720], [0, 0], [-1, -1]])
+    assert.equal(Model.resolutionLabel(w, h), '', w + 'x' + h)
+  assert.equal(Model.resolutionLabel(undefined, 1080), '')
+  assert.equal(Model.resolutionLabel(NaN, 2160), '')
+  assert.equal(Model.resolutionLabel('3840', '2160'), '4K')
+})
+
+test('resolution choices hide stretched and legacy modes, keeping clean labels', () => {
+  const m = { enabled: true, width: 3840, height: 2160, refreshRate: 60, availableModes: [
+    mode(3840, 2160, 60), mode(3840, 2160, 30),
+    mode(2560, 1440, 60), mode(1920, 1080, 60),
+    mode(1920, 1200, 60), mode(1280, 1024, 60),
+    mode(1024, 768, 60), mode(640, 480, 60), mode(1280, 720, 60),
+  ] }
+  const choices = Model.resolutionChoices(m)
+  assert.deepEqual(choices.map(c => c.label),
+    ['4K · 3840×2160', '1440p · 2560×1440', '1080p · 1920×1080'])
+  assert.deepEqual(choices.map(c => c.value),
+    ['3840x2160@60.00', '2560x1440@60.00', '1920x1080@60.00'])
+  assert.deepEqual(choices.map(c => [c.width, c.height]), [[3840, 2160], [2560, 1440], [1920, 1080]])
+  assert.deepEqual(Model.cardChoices(m, 'mode'), choices)
+  assert.deepEqual(Model.resolutionChoices({}), [])
+  assert.deepEqual(Model.resolutionChoices(undefined), [])
+})
+
+test('an ultrawide keeps one clean native choice without a redundant tag', () => {
+  const m = { enabled: true, width: 3840, height: 1600, refreshRate: 75, availableModes: [
+    mode(3840, 1600, 75), mode(3440, 1440, 75), mode(2560, 1080, 75), mode(1920, 1080, 75),
+  ] }
+  assert.deepEqual(Model.resolutionChoices(m).map(c => c.label), ['3840×1600'])
+  assert.deepEqual(Model.resolutionChoices(m).map(c => c.value), ['3840x1600@75.00'])
+})
+
+test('the running non-native size always stays reachable and the list stays short', () => {
+  const runningUltrawide = { enabled: true, width: 3840, height: 1600, refreshRate: 60, availableModes: [
+    mode(3840, 2160, 60), mode(3840, 1600, 60), mode(2560, 1440, 60), mode(1920, 1080, 60),
+  ] }
+  assert.deepEqual(Model.resolutionChoices(runningUltrawide).map(c => c.value),
+    ['3840x2160@60.00', '3840x1600@60.00', '2560x1440@60.00', '1920x1080@60.00'])
+  assert.deepEqual(Model.resolutionChoices(runningUltrawide).map(c => c.label),
+    ['4K · 3840×2160', '3840×1600', '1440p · 2560×1440', '1080p · 1920×1080'])
+
+  // Six valid sizes, but only five entries survive: never the running one.
+  const many = { enabled: true, width: 1920, height: 1080, refreshRate: 60, availableModes: [
+    mode(3840, 2160, 60), mode(2880, 1620, 60), mode(2560, 1440, 60),
+    mode(2304, 1296, 60), mode(2048, 1152, 60), mode(1920, 1080, 60),
+  ] }
+  const capped = Model.resolutionChoices(many)
+  assert.equal(capped.length, 5)
+  assert.ok(capped.some(c => c.value === '1920x1080@60.00'), 'current size survives the cap')
+  assert.equal(capped[0].value, '3840x2160@60.00')
+})
+
+test('a sub-1080p panel falls back to everything it advertises, cleanly labelled', () => {
+  const small = { enabled: true, width: 1280, height: 720, refreshRate: 60, availableModes: [
+    mode(1280, 720, 60), mode(1024, 768, 60), mode(800, 600, 60),
+  ] }
+  assert.deepEqual(Model.resolutionChoices(small).map(c => c.label),
+    ['1280×720', '1024×768', '800×600'])
+  assert.deepEqual(Model.resolutionChoices(small).map(c => c.value),
+    ['1280x720@60.00', '1024x768@60.00', '800x600@60.00'])
+  // The fallback list is still capped and still retains the running size.
+  const smallMany = { enabled: true, width: 1366, height: 768, refreshRate: 60, availableModes: [
+    mode(1366, 768, 60), mode(1280, 800, 60), mode(1280, 720, 60),
+    mode(1024, 768, 60), mode(1024, 600, 60), mode(800, 600, 60), mode(640, 480, 60),
+  ] }
+  const fallback = Model.resolutionChoices(smallMany)
+  assert.equal(fallback.length, 5)
+  assert.ok(fallback.some(c => c.value === '1366x768@60.00'))
+  assert.equal(fallback[0].value, '1366x768@60.00')
+})
+
+test('refresh choices collapse near-duplicate rates and hide cinema noise', () => {
+  // A 60 Hz Acer: 23.98/30/50 disappear, 59.94 folds into 60.
+  const acer = { enabled: true, width: 1920, height: 1080, refreshRate: 60, availableModes: [
+    mode(1920, 1080, 23.98), mode(1920, 1080, 30), mode(1920, 1080, 50),
+    mode(1920, 1080, 59.94), mode(1920, 1080, 60),
+    mode(3840, 2160, 60),
+  ] }
+  const acerChoices = Model.refreshChoices(acer)
+  assert.deepEqual(acerChoices, [{ label: '60 Hz', value: '1920x1080@60.00' }])
+  assert.deepEqual(Model.cardChoices(acer, 'refresh'), acerChoices)
+
+  // A 240 Hz MSI: only the real steps remain, sorted ascending.
+  const msi = { enabled: true, width: 2560, height: 1440, refreshRate: 240, availableModes: [
+    mode(2560, 1440, 60), mode(2560, 1440, 120),
+    mode(2560, 1440, 239.97), mode(2560, 1440, 240),
+  ] }
+  assert.deepEqual(Model.refreshChoices(msi).map(c => c.label), ['60 Hz', '120 Hz', '240 Hz'])
+  assert.deepEqual(Model.refreshChoices(msi).map(c => c.value),
+    ['2560x1440@60.00', '2560x1440@120.00', '2560x1440@240.00'])
+  assert.deepEqual(Model.cardChoices(msi, 'refresh'), Model.refreshChoices(msi))
+})
+
+test('the exact running rate is never hidden, even when it is fractional or lower', () => {
+  const fractional = { enabled: true, width: 1920, height: 1080, refreshRate: 59.94, availableModes: [
+    mode(1920, 1080, 30), mode(1920, 1080, 59.94), mode(1920, 1080, 60),
+  ] }
+  assert.deepEqual(Model.refreshChoices(fractional).map(c => c.label), ['59.94 Hz', '60 Hz'])
+  assert.deepEqual(Model.refreshChoices(fractional).map(c => c.value),
+    ['1920x1080@59.94', '1920x1080@60.00'])
+
+  // Running at 30 Hz on a 60 Hz panel keeps the current 30 Hz mode reachable.
+  const slow = { enabled: true, width: 1920, height: 1080, refreshRate: 30, availableModes: [
+    mode(1920, 1080, 30), mode(1920, 1080, 60),
+  ] }
+  assert.deepEqual(Model.refreshChoices(slow).map(c => c.label), ['30 Hz', '60 Hz'])
+  assert.deepEqual(Model.refreshChoices(slow).map(c => c.value),
+    ['1920x1080@30.00', '1920x1080@60.00'])
+
+  // A panel with nothing at this size, and a broken rate, degrade quietly.
+  assert.deepEqual(Model.refreshChoices({}), [])
+  assert.deepEqual(Model.refreshChoices(undefined), [])
+  assert.deepEqual(Model.refreshChoices({ enabled: true, width: 1920, height: 1080, refreshRate: 60,
+    availableModes: [{ width: 1920, height: 1080, rate: NaN, mode: 'bad' }, mode(1920, 1080, 60)]
+  }).map(c => c.value), ['1920x1080@60.00'])
+})
+
+test('panel width stays calm per monitor count and widens only for arranging', () => {
+  for (const name of ['resolutionLabel', 'refreshChoices', 'panelWidth'])
+    assert.equal(typeof Model[name], 'function')
+  assert.equal(Model.panelWidth(0, false), 460)
+  assert.equal(Model.panelWidth(1, false), 460)
+  assert.equal(Model.panelWidth(2, false), 760)
+  assert.equal(Model.panelWidth(3, false), 1040)
+  assert.equal(Model.panelWidth(4, false), 1040)
+  assert.equal(Model.panelWidth(1, true), 680)
+  assert.equal(Model.panelWidth(0, true), 680)
+  assert.equal(Model.panelWidth(2, true), 760)
+  assert.equal(Model.panelWidth(3, true), 1040)
+  assert.equal(Model.panelWidth(undefined, false), 460)
+  assert.equal(Model.panelWidth(undefined, true), 680)
+  assert.equal(Model.panelWidth(), 460)
+})

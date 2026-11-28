@@ -1,85 +1,62 @@
-# Monitor Desk 3.3 — Hardening release
+# Monitor Desk 3.3.1 — Omarchy 4.6 reliability and desk polish
 
-*Formerly Monitor Switcher. Same plugin ID, commands and settings.*
+*2026-11-28 · Formerly Monitor Switcher. Same plugin ID, commands and settings.*
 
-Monitor Desk 3.3 has **no new features**. It is a reliability pass over the
-whole plugin after a full code review: display changes are safer to apply and
-recover from, hardware identity survives cable and dock changes, and the panel
-and Night Light are more resilient. The layout and panel visuals are unchanged
-(only footer/help wording was corrected), so the existing screenshots still
-apply.
+Monitor Desk 3.3.1 keeps the 3.3 hardening work and adds Omarchy 4.6
+compatibility, first-class scene switching, a debounced keybind wrapper, and the
+stock Display panel's layout and readability refinements. Existing settings and
+keybinds keep working; no configuration migration is required.
 
-## Safer display changes
+## Reliability and Omarchy 4.6 compatibility
 
-- **Rollback can't loop forever.** Pre-existing compositor configuration errors
-  no longer block a trial or its rollback. A rollback that cannot be verified
-  stops after a few attempts with a clear error instead of reloading forever;
-  `monitor-switcher revert <token>` resets and retries.
-- **The Keep window is really 20 seconds.** It starts once the change has been
-  fully applied and verified — including reload, verification, GPU-wedge
-  recovery and the client-refresh bounce — not while those are still running.
-- **Keep still works if the recovery snapshot fails.** The confirmed change is
-  saved first; a failed snapshot only warns. A corrupt snapshot is repaired.
-- **Safer client refresh.** After a verified change, monitors are bounced one at
-  a time, the last usable display is never switched off, a failed re-enable
-  falls back to a checked reload, and the layout is verified again before the
-  change counts as kept.
-- **Scale and resolution changes reflow the desk.** Neighbouring screens slide
-  to keep edges touching; if no valid layout exists the change is refused before
-  anything is written. `swap` clears all pins and re-packs a row.
+- **Modeset-safe command timeouts.** `reload` and `hl.monitor` power changes now
+  get a 10-second bound, because a 4K DRM modeset can take over three seconds;
+  the old 3-second bound could kill `hyprctl` and roll back a power change. Fast
+  IPC queries (`configerrors`, `focus`) keep the 3-second bound, and the outer
+  lock and panel timeouts are widened in step.
+- **Guarded layouts own their monitor settings.** Generated layouts now set
+  `omarchy_monitor_panel_settings = false` inside the existing
+  `if layout_active then` block. Omarchy 4.6's `default/hypr/monitor-settings.lua`
+  can no longer override Monitor Desk rules on reload or after
+  `omarchy refresh hyprland`, while the guard still fails open when it is
+  inactive.
+- **Identity reconciliation comes first.** `cmd_toggle` reconciles EDID
+  identities before resolving a monitor, so alias-based keybinds keep working on
+  the first press after DRM connector renumbering.
 
-## Hardware identity and layout
+## Scene switching and debounced keybinds
 
-- Unique EDID identities are matched across connectors, so swapping or renaming
-  cables rebinds each config entry and its on/off state instead of disabling the
-  panel. A different monitor on a known connector is adopted and re-keyed rather
-  than reported as an error; identical identities fall back to connector
-  matching. Entries whose monitor is absent while another uses their connector
-  are parked as `PARKED-<old output>` — shown disconnected, settings and
-  off-state retained, and rebound when the monitor returns. Night Light follows
-  the rebind.
-- Rotation now tries every touching edge that keeps the desktop connected
-  instead of giving up on the nearest island. Relative `move` pins every
-  resolved screen so the rest of the desk cannot drift.
-- Unclean scales are rounded to a Hyprland-clean value, and a hand-written
-  explicit mode that the monitor no longer advertises is mapped to the nearest
-  advertised rate (or its preferred mode) with a warning instead of blocking
-  every other output.
+- **`only <id>...` and `enable-all` are first-class verbs.** Each scene switch
+  uses a single reload under the backend lock, with blackout protection,
+  returning-display slot placement, pending-trial gating, and full
+  `state.json`/`config.json` rollback.
+- **`bin/monitor-keybind` is the recommended keybind target.** It adds a
+  non-blocking `flock` debounce, so pressing a key twice during a slow modeset
+  cannot queue a reversal. Progress, success and failure are reported through
+  `omarchy-notification-send`, with the progress toast replaced in place.
+  `bin/monitor-switcher` remains the direct backend for scripts.
 
-## Night Light
+## Stock Display panel best practices
 
-- The range is consistently **2500–5000 K**.
-- An output disappearing during another output's apply no longer stops the
-  service.
-- A gamma control conflict (for example during a service handover) retries with
-  backoff instead of staying latched.
-- Malformed Wayland events now fail with one clean error line instead of a
-  traceback; oversized stdin requests are dropped and late control events are
-  ignored. The preference/config caps are aligned and turning a fresh output off
-  no longer grows the preference file.
-
-## Panel
-
-- A recovery trial started from Arrange now shows its Keep/Revert controls, and
-  confirmation keeps the safe Revert default.
-- Only the open panel polls and reads brightness; the countdown is idle when the
-  panel is closed.
-- "Reopen the panel to retry" restarts Night Light from any screen.
-- Rotation and Night Light popups close from their own chip. Brightness IPC
-  input is validated, brightness reads are time-limited, and a specific Night
-  Light failure is preserved.
-- Boot-guard migration refusals are surfaced and retried; the footer calls the
-  `Super + Shift + Ctrl + 1…N` convention a suggested shortcut, and the help
-  uses lowercase `j`/`k`/`h`/`l`.
+- Resolution choices show native-aspect modes of at least 1080p (up to five),
+  labelled `4K`, `1440p` or `1080p`, and always keep the current mode selectable.
+- Refresh choices collapse near-duplicate fractional timings and sub-60 Hz noise
+  into the whole-Hz choices people actually pick, while preserving the running
+  rate.
+- A display with only one resolution or refresh rate gets a calm informational
+  chip instead of a one-item dropdown.
+- The panel adapts its width: `460` px for one display, `760` px for two, and
+  `1040` px for three or more, with extra room in Arrange.
+- Scrolling the bar icon adjusts the focused display's brightness and reports it
+  through Omarchy's native OSD. A closed panel probes brightness once per focused
+  display rather than polling.
+- `Ctrl + h/j/k/l` (`Ctrl + Arrows`) arranges displays inline; from the gallery
+  it opens Arrange with the highlighted display already selected.
 
 ## Upgrade notes
 
-- Plugin ID `case.monitor-switcher`, commands, config/state paths, settings and
-  shortcuts are unchanged; manifest is **3.3.0**.
-- The 3.2.2/3.2.3 boot guard is unchanged and still protects against a selected
-  monitor being unplugged at boot.
-- No new screenshots or artwork: the layout and panel visuals are unchanged
-  apart from corrected footer/help wording.
+- The plugin ID is still `case.monitor-switcher`; commands, config/state paths,
+  settings and shortcuts are unchanged. `manifest.json` is **3.3.1**.
 - Update with:
 
 ```bash

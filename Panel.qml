@@ -57,8 +57,12 @@ Panel {
   property bool reopenAfterAction: false
   readonly property bool layoutBusy: sharedActionRunning || refreshPending !== null
 
+  // Carry sub-notch touchpad deltas between wheel events on the bar icon.
+  property real wheelAccumulator: 0
   property int brightnessPercent: 0
   property bool brightnessAvailable: false
+  // The focused display whose one closed-panel DDC probe has already run.
+  property string brightnessProbedFor: ""
   property string brightnessReadTarget: ""
   property string brightnessWriteTarget: ""
   property int pendingBrightnessPercent: 0
@@ -82,6 +86,11 @@ Panel {
     }
     return result
   }
+  // Width follows the displays that are actually there and grows for Arrange;
+  // Model.panelWidth owns the numbers. The guard only keeps the panel usable if
+  // Panel.qml and Model.js ever drift apart, e.g. during an in-place upgrade.
+  readonly property int panelTargetWidth: typeof Model.panelWidth === "function"
+    ? Model.panelWidth(galleryMonitors.length, arranging) : 1040
 
   function refresh() {
     if (switcherProc.running) { refreshQueued = true; return }
@@ -134,8 +143,15 @@ Panel {
     // A blocked second action is a transient status, not an error to leave behind.
     if (noticeKind === "pending" && !pending) { actionNotice = ""; noticeKind = "" }
     refreshClock = Date.now() / 1000
-    // Closed panels must not start a DDC brightness read on every shared snapshot.
-    if (opened) refreshBrightness()
+    // An open panel keeps the brightness slider current. A closed one needs a
+    // single probe per focused display so the bar icon's wheel works before the
+    // panel has ever been opened — without polling DDC while it stays shut.
+    if (opened) {
+      brightnessProbedFor = focusedMonitor
+      refreshBrightness()
+    } else {
+      probeBrightness()
+    }
   }
 
   function acceptNightLight(state) {
@@ -154,6 +170,18 @@ Panel {
       return
     }
     nightLightProc.write(JSON.stringify({output: output, value: value}) + "\n")
+  }
+
+  // One DDC read per focused display while the panel is closed: enough for the
+  // bar icon's wheel, not a poll. Restricted to the focused screen's bar
+  // instance so multi-monitor setups never race concurrent DDC/CI probes.
+  function probeBrightness() {
+    if (brightnessAvailable || !focusedMonitor || !focusedMeta.usable) return
+    if (screenName !== "" && screenName !== focusedMonitor) return
+    if (brightnessProbedFor === focusedMonitor) return
+    if (brightnessProc.running || setBrightnessProc.running) return
+    brightnessProbedFor = focusedMonitor
+    refreshBrightness()
   }
 
   function refreshBrightness() {
@@ -177,7 +205,7 @@ Panel {
     reopenAfterAction = opened && verb !== "focus"
     // argv carries all user/output values; none are interpolated into shell code.
     // Bounded so onExited (and with it PanelRegistry.actionFinished) always runs.
-    actionProc.command = ["timeout", "-k", "1", "45", "bash",
+    actionProc.command = ["timeout", "-k", "1", "60", "bash",
       Qt.resolvedUrl("bin/monitor-action").toString().replace(/^file:\/\//, ""), verb, output, value || ""]
     // Keep optional arguments absent, rather than forwarding an empty fourth argument.
     if (!value) actionProc.command = actionProc.command.slice(0, -1)
@@ -203,6 +231,12 @@ Panel {
     setBrightnessProc.command = Model.settingCommand("omarchy-brightness-display",
       ["--no-osd", "--monitor", brightnessWriteTarget, percent + "%"])
     setBrightnessProc.running = true
+  }
+
+  // The wheel speaks through Omarchy's own OSD, so scrolling here feels like
+  // the rest of the desktop instead of a private, panel-only indicator.
+  function showBrightnessOsd(percent) {
+    if (bar && bar.shell) bar.shell.summon("omarchy.osd", JSON.stringify({ icon: "brightness", value: percent }))
   }
 
   function nearestTextStop(px) {
@@ -252,6 +286,25 @@ Panel {
       visibleSections.map(function(section) { return sectionCount(section) }))
     focusSection = target.section
     selectedIndex = target.index
+  }
+  // Ctrl+H/J/K/L (or Ctrl+arrows) from the gallery opens Arrange with the
+  // highlighted display already selected, so one chord moves it: that is the
+  // whole point of a spatial shortcut. Inside Arrange it just places it.
+  function quickArrange(direction) {
+    if (layoutBusy || stateError !== "" || enabledDisplayCount < 2) return
+    if (arranging) { arrangement.place(direction); return }
+    var monitor = galleryMonitors[selectedIndex]
+    if (!monitor || !monitor.usable) return
+    gallery.closeEditor()
+    cursorActive = true
+    arranging = true
+    // The editor rebuilds its draft as it becomes visible, ordered by its own
+    // rules: select by output instead of assuming the gallery's index.
+    if (!arrangement.draft.some(function(box) { return box.output === monitor.output })) arrangement.reset()
+    var index = arrangement.draft.findIndex(function(box) { return box.output === monitor.output })
+    if (index < 0) return
+    arrangement.select(index)
+    arrangement.place(direction)
   }
   function activateCursor() {
     if (gallery.editorOutput) { gallery.applyEditor(); return }
@@ -353,6 +406,8 @@ Panel {
     brightnessDebounce.stop()
     brightnessSetQueued = false
     brightnessAvailable = false
+    // A newly focused display earns its own single closed-panel probe.
+    brightnessProbedFor = ""
   }
   onIpcOwnerChanged: {
     if (!root.ipcOwner) return
@@ -416,7 +471,7 @@ Panel {
   Process {
     id: switcherProc
     // Bounded: a wedged backend lock must surface as an error, not stall the panel.
-    command: ["bash", "-o", "pipefail", "-c", "timeout -k 1 35 \"$1\" state --json 2> >(head -c 65536 >&2) | head -c 262144", "monitor-switcher", root.scriptPath]
+    command: ["bash", "-o", "pipefail", "-c", "timeout -k 1 40 \"$1\" state --json 2> >(head -c 65536 >&2) | head -c 262144", "monitor-switcher", root.scriptPath]
     stdout: StdioCollector { id: stateOutput; waitForEnd: true }
     stderr: StdioCollector { id: stateErrors; waitForEnd: true }
     onExited: function(exitCode) {
@@ -530,6 +585,17 @@ Panel {
     iconComponent: Component { MonitorLogo { color: button.active && button.useActiveColor ? button.activeColor : button.foreground } }
     tooltipText: "Monitor Desk"
     onPressed: function(b) { root.toggle() }
+    // Wheel over the mark adjusts this display's brightness and announces it
+    // through the native OSD; DragSlider keeps scrolling safely once the panel
+    // is open, so the two gestures never collide.
+    onWheelMoved: function(delta) {
+      if (!root.brightnessAvailable) return
+      var wheel = Util.wheelSteps(root.wheelAccumulator, delta)
+      root.wheelAccumulator = wheel.remainder
+      if (wheel.steps === 0) return
+      root.setBrightness(root.brightnessPercent + wheel.steps * 5)
+      root.showBrightnessOsd(root.brightnessPercent)
+    }
   }
 
   KeyboardPanel {
@@ -540,7 +606,8 @@ Panel {
     open: root.opened
     focusTarget: keyCatcher
     borderSpec: Border.flat(Util.alpha(Color.foreground, 0.18), 1)
-    contentWidth: panel.fittedContentWidth(Style.space(1160))
+    // A calm width for one or two displays, roomier for a full desk or Arrange.
+    contentWidth: panel.fittedContentWidth(Style.space(root.panelTargetWidth))
     // Show the whole panel whenever the screen has room; KeyboardPanel caps it
     // to the available height, and the ScrollView takes over only beyond that.
     contentHeight: panel.fittedContentHeight(panelColumn.implicitHeight)
@@ -557,6 +624,15 @@ Panel {
         value: Style.space(18)
         when: keyCatcher.popupSurface !== null
       }
+      // Ctrl+H/J/K/L (or Ctrl+arrows) moves the highlighted display in the
+      // desktop layout instead of moving the cursor; from the gallery that
+      // opens Arrange with the same display already selected.
+      reorderable: !root.refreshPending && root.enabledDisplayCount > 1
+        && gallery.editorOutput === ""
+        && (root.arranging || (root.cursorActive && root.focusSection === "monitors"))
+      reorderableSideways: reorderable
+      onReorderRequested: function(dy) { root.quickArrange(dy < 0 ? "above" : "below") }
+      onReorderSidewaysRequested: function(dx) { root.quickArrange(dx < 0 ? "left" : "right") }
       onMoveRequested: function(dx, dy) { root.moveCursor(dx, dy) }
       onActivateRequested: if (root.cursorActive) root.activateCursor()
       onTextKey: function(text) { root.textKey(text) }
@@ -879,6 +955,7 @@ Panel {
               Repeater {
                 model: root.arranging ? [
                   ["Arrow keys", "Place the selected display relative to the reference display"],
+                  ["Ctrl + h/j/k/l", "Move selected display in desktop layout"],
                   ["N", "Select the next display"],
                   ["Enter", "Apply the preview, or activate the selected Keep/Revert button"],
                   ["Esc", "Return to display settings"]
@@ -891,6 +968,7 @@ Panel {
                   ["O", "Rotate the selected display (portrait or landscape)"],
                   ["P", "Turn the selected display on or off"],
                   ["A", "Open display arrangement"],
+                  ["Ctrl + h/j/k/l", "Move selected display in desktop layout"],
                   ["Esc", "Close settings, then close the panel"],
                   ["Super + Ctrl + M", "Suggested key to open this panel from anywhere (add it to ~/.config/hypr/bindings.lua)"]
                 ]
@@ -902,6 +980,7 @@ Panel {
                     id: shortcutKeys
                     width: Style.space(125)
                     text: modelData[0]
+                    textFormat: Text.PlainText
                     color: Color.foreground
                     font.family: root.uiFontFamily
                     font.pixelSize: Style.font.caption
@@ -912,6 +991,7 @@ Panel {
                     anchors.left: shortcutKeys.right
                     anchors.right: parent.right
                     text: modelData[1]
+                    textFormat: Text.PlainText
                     wrapMode: Text.WordWrap
                     color: Util.alpha(Color.foreground, 0.65)
                     font.family: root.uiFontFamily

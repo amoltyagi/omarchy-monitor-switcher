@@ -1,5 +1,38 @@
 # Changelog
 
+## 3.3.1 — Omarchy 4.6 modeset, identity & keybind fixes — 2026-11-28
+
+- **Modeset-safe `bounded_hyprctl` timeout.** `reload` and `hl.monitor` power
+  changes now get a 10 s bound (a 4K DRM modeset was measured at ~3.15 s,
+  causing the old 3 s bound to SIGKILL `hyprctl` and roll back power-off
+  toggles), while fast IPC queries (`configerrors`, `focus`) keep the 3 s
+  bound. Outer lock/panel timeouts are widened in step (`lock_backend` 30 s,
+  panel state poll 40 s, panel action 60 s).
+- **Prevent Omarchy 4.6 display-panel persistence from overriding layouts.**
+  Generated guarded layouts now set `omarchy_monitor_panel_settings = false`
+  inside `if layout_active then`, so `default/hypr/monitor-settings.lua`
+  cannot clobber Monitor Desk rules on reload or after `omarchy refresh
+  hyprland`, while failing open cleanly when the boot guard is inactive.
+- **`toggle`/`enable`/`disable` reconcile identities first.** `cmd_toggle` now
+  runs `prepare` before `resolve`, so alias-based keybinds keep working on the
+  first press after DRM connector renumbering.
+- **First-class scene verbs.** Added `monitor-switcher only <id>...` and
+  `monitor-switcher enable-all` for single-reload multi-monitor scene switches
+  under the backend lock with blackout protection, returning-display slot
+  placement, pending-trial gating, and full `state.json`/`config.json`
+  rollback.
+- **Debounced keybind notification wrapper.** Added `bin/monitor-keybind`
+  (non-blocking `flock` debounce so double-presses during a slow modeset never
+  queue a reversal, plus in-place `omarchy-notification-send` progress,
+  transient success, and persistent failure toasts).
+- **Omarchy stock panel best practices.** Filtered resolution choices to native
+  aspect ≥1080p (up to 5, with `4K`/`1440p`/`1080p` labels and current-mode
+  preservation), collapsed fractional/sub-60 Hz refresh noise while keeping the
+  running rate, rendered single-choice resolution/refresh chips as calm
+  informational pills, added adaptive panel widths (`460`/`760`/`1040` px),
+  added bar-icon scroll-wheel brightness with native `omarchy.osd` feedback,
+  and wired `Ctrl + h/j/k/l` (`Ctrl + Arrows`) for inline spatial arrangement.
+
 ## 3.3.0 — Hardening release — 2026-10-23
 
 **Correctness and documentation pass from the 2026-10-23 code review.** The
